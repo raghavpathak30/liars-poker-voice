@@ -1,0 +1,152 @@
+# Study guide
+
+Read each file next to this page. Line numbers are correct for the commit that
+added this page. They will move when you change the code.
+
+The practice changes have no solutions here. Try each one with a timer, and write
+the test first.
+
+**How the files fit together:** `rules.py` knows cards and bids. `game.py` uses it
+to run a game. `bot.py` uses it to choose a move. `report.py` uses it to spot
+bluffs. `play.py` joins the game and the bot so you can type and play.
+
+---
+
+## rules.py
+
+**What it does:** It defines a card and a bid. It answers four questions: does the
+bid name everything it needs, is it higher than the last bid, is the hand really
+in the pool, and does one card help a bid? It also turns a bid into words.
+
+**Lines you will most likely be asked about**
+
+1. Line 73: `return HANDS.index(new.hand) > HANDS.index(last.hand)`
+   The list `HANDS` goes from low to high, so a later place in the list means a
+   better hand. If both bids are the same hand, the code below compares ranks. It
+   never looks at the suit, and that is why all suits are equal.
+2. Line 84: `return [14, 2, 3, 4, 5]`
+   This is the only place where the ace is low. Every other straight is the top
+   card and the four ranks below it, so Q-K-A-2-3 can never match.
+3. Line 118: `lower_cards = [rank for rank in suit_ranks if rank < bid.rank]`
+   A flush needs four LOWER cards of the same suit. With A, K, Q, J, 10 of hearts,
+   a "queen high" flush is false, because only the jack and the ten are lower.
+
+**Practice changes**
+
+1. Rank the suits, so that a spades flush beats a hearts flush with the same top card.
+2. Make "pair of kings" mean exactly two kings, not at least two.
+
+---
+
+## game.py
+
+**What it does:** It runs one game. It shuffles, deals, keeps the turn, refuses
+bids that are not allowed, decides who lost a round, gives the loser one more
+card, and says who won.
+
+**Lines you will most likely be asked about**
+
+1. Line 58: `if self.bids and not is_higher(bid, self.bids[-1]):`
+   The first bid of a round has nothing to beat, so `self.bids` is checked first.
+   A refused bid raises an error before anything changes, so it is still the same
+   player's turn.
+2. Line 72: `loser = player if was_true else bidder`
+   Here `player` is the one who called "liar". If the hand is there, the caller
+   loses. If not, the bidder loses.
+3. Line 79: `self.starter = other(self.starter)`
+   The first bid moves one seat every round. It does not depend on who lost.
+
+**Practice changes**
+
+1. The loser of a round makes the first bid of the next round.
+2. Each player starts with 5 cards and loses one card for each lost round. A player
+   with no cards left is out.
+
+---
+
+## bot.py
+
+**What it does:** It chooses the bot's move. It deals the unknown cards at random
+400 times and counts how often each bid is true. Deals that fit what the human
+said count more. Then it raises, bluffs or calls "liar".
+
+**Lines you will most likely be asked about**
+
+1. Line 63: `def choose_move(my_cards: list[Card], human_count: int, bids: list[Bid]) -> Bid | None:`
+   This is the proof that the bot does not cheat. It gets its own cards, a number
+   and the bids. It never gets the game object or the human's cards. `None` means
+   "call liar".
+2. Line 76: `choice = believed[-1]`
+   `believed` holds every legal raise that is at least 50% likely, from low to
+   high. The last one is the highest. A high bid gives the human less room.
+3. Line 82: `if believed and doubt > chances[choice]:`
+   `doubt` is the chance that the last bid is false. The bot calls when that is
+   more likely than its own raise being true.
+
+Also know why the numbers 4 and 7 are there (lines 13 and 14), and that the idea
+comes from Kushagra Garg's website.
+
+**Practice changes**
+
+1. Make the bot raise to the lowest bid that it believes, not the highest.
+2. Make the bot never bluff when it holds 5 cards, because one more loss puts it out.
+
+---
+
+## report.py
+
+**What it does:** It takes a list of the human's bids and makes the tell report:
+how many bids, how many bluffs, how many bluffs were caught, and the middle pause
+for bluffs and for honest bids. It makes a two-line version to speak and a full
+version for the page. Nothing fills that list during a game yet. The tests use
+made-up pause times.
+
+**Lines you will most likely be asked about**
+
+1. Line 35: `return not any(helps(card, record.bid) for card in record.own_cards)`
+   This is the meaning of a bluff: none of my own cards help the claim. So a bluff
+   can still be true by luck, because the other player may hold the cards.
+2. Line 45: `if len(bluffs) >= MIN_BIDS and len(honest) >= MIN_BIDS:`
+   With fewer than 3 of each, the pauses stay `None` and the report says "not
+   enough bids". This is how the report never invents a pattern.
+3. Line 46: `bluff_pause = median(record.pause for record in bluffs)`
+   The median is the middle value. One very long pause, for example when someone
+   answers the door, moves an average a lot but hardly moves the median.
+
+**Practice changes**
+
+1. Call a bid a bluff when fewer than two of my own cards help it.
+2. Also report how many honest bids the bot called "liar" on and was right about.
+
+---
+
+## play.py
+
+**What it does:** It lets you play in the terminal by typing. It turns typed words
+into a bid, asks again when the words are unclear, and prints every move and the
+cards at the end of each round. It makes no decisions about the rules.
+
+**Lines you will most likely be asked about**
+
+1. Line 31: `raise ValueError("I did not understand that bid.")`
+   Unclear words are never guessed. The same idea is needed for voice.
+2. Line 70: `except ValueError as error:`
+   Unclear words and bids that are not allowed both arrive here. The loop prints
+   the reason and asks again.
+3. Line 75: `bid = choose_move(game.hands["bot"], len(game.hands["human"]), game.bids)`
+   The human's cards are counted here, and only the number goes to the bot.
+
+**Practice changes**
+
+1. Let the player type "repeat" to see the last bid again without losing the turn.
+2. After three unclear answers in a row, the player loses the round.
+
+---
+
+## Good questions to practise out loud
+
+- Why does code decide everything, and not the language model?
+- Why is the bot's estimate only an estimate? What happens with 40 deals, or 40,000?
+- Why does "king high" have a special rule for fewer than 5 cards, and can that
+  happen in a two-player game that starts with 3 cards each?
+- Which test would fail if you ranked the suits by mistake?
