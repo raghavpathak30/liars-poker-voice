@@ -1,4 +1,4 @@
-"""Cards, bids, comparing bids, and "is this hand in the pool?"."""
+"""Cards, bids, comparing bids, "is this hand in the pool?", and a bid in words."""
 
 from dataclasses import dataclass
 
@@ -16,6 +16,11 @@ HANDS = [
     "four_of_a_kind",
     "straight_flush",
 ]
+
+RANK_NAMES = {
+    2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight",
+    9: "nine", 10: "ten", 11: "jack", 12: "queen", 13: "king", 14: "ace",
+}
 
 
 @dataclass(frozen=True)
@@ -113,3 +118,43 @@ def is_true(bid: Bid, pool: list[Card]) -> bool:
         lower_cards = [rank for rank in suit_ranks if rank < bid.rank]
         return bid.rank in suit_ranks and len(lower_cards) >= 4
     return all(rank in suit_ranks for rank in straight_ranks(bid.rank))
+
+
+def helps(card: Card, bid: Bid) -> bool:
+    """Is this card part of the claimed hand?
+
+    The bot uses it to read a bid, and the tell report uses it to spot a bluff.
+    """
+    if bid.hand == "straight":
+        return card.rank in straight_ranks(bid.rank)
+    if bid.hand == "flush":
+        return card.suit == bid.suit and card.rank <= bid.rank
+    if bid.hand == "straight_flush":
+        return card.suit == bid.suit and card.rank in straight_ranks(bid.rank)
+    return card.rank in (bid.rank, bid.second_rank)
+
+
+def plural(rank: int) -> str:
+    return "sixes" if rank == 6 else RANK_NAMES[rank] + "s"
+
+
+def describe(bid: Bid) -> str:
+    """The bid in words. The screen and the voice both use this text."""
+    top = RANK_NAMES[bid.rank]
+    if bid.hand == "high_card":
+        return f"{top} high"
+    if bid.hand == "pair":
+        return f"pair of {plural(bid.rank)}"
+    if bid.hand == "two_pair":
+        return f"two pair, {plural(bid.rank)} and {plural(bid.second_rank)}"
+    if bid.hand == "three_of_a_kind":
+        return f"three of a kind, {plural(bid.rank)}"
+    if bid.hand == "straight":
+        return f"{top} high straight"
+    if bid.hand == "flush":
+        return f"{top} high, {bid.suit} flush"
+    if bid.hand == "full_house":
+        return f"full house, three {plural(bid.rank)} and two {plural(bid.second_rank)}"
+    if bid.hand == "four_of_a_kind":
+        return f"four of a kind, {plural(bid.rank)}"
+    return f"{top} high, {bid.suit} straight flush"
