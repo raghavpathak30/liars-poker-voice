@@ -105,18 +105,20 @@ Also know these two:
 **What it does:** It takes a list of the human's bids and makes the tell report:
 how many bids, how many bluffs, how many bluffs were caught, and the middle pause
 for bluffs and for honest bids. It makes a two-line version to speak and a full
-version for the page. Nothing fills that list during a game yet. The tests use
-made-up pause times.
+version for the page. `agent.py` fills that list during a voice game, but it does
+not measure pauses yet. The tests use made-up pause times.
 
 **Lines you will most likely be asked about**
 
-1. Line 35: `return not any(helps(card, record.bid) for card in record.own_cards)`
+1. Line 36: `return not any(helps(card, record.bid) for card in record.own_cards)`
    This is the meaning of a bluff: none of my own cards help the claim. So a bluff
    can still be true by luck, because the other player may hold the cards.
-2. Line 45: `if len(bluffs) >= MIN_BIDS and len(honest) >= MIN_BIDS:`
+2. Line 53: `if len(bluff_pauses) >= MIN_BIDS and len(honest_pauses) >= MIN_BIDS:`
    With fewer than 3 of each, the pauses stay `None` and the report says "not
-   enough bids". This is how the report never invents a pattern.
-3. Line 46: `bluff_pause = median(record.pause for record in bluffs)`
+   enough bids". This is how the report never invents a pattern. The first bid of a
+   round is counted as a bid, but line 41 leaves its pause out, because the human was
+   also looking at new cards.
+3. Line 54: `bluff_pause = median(bluff_pauses)`
    The median is the middle value. One very long pause, for example when someone
    answers the door, moves an average a lot but hardly moves the median.
 

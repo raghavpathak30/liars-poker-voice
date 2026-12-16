@@ -17,8 +17,9 @@ class BidRecord:
 
     bid: Bid
     own_cards: list[Card]  # the human's cards when they made the bid
-    pause: float  # seconds from the bot going quiet to the human starting to speak
+    pause: float | None  # seconds from the bot going quiet to the human speaking, if measured
     caught: bool  # the bot called liar on this bid and was right
+    opening: bool = False  # first bid of a round: the human was also looking at new cards
 
 
 @dataclass(frozen=True)
@@ -35,16 +36,23 @@ def is_bluff(record: BidRecord) -> bool:
     return not any(helps(card, record.bid) for card in record.own_cards)
 
 
+def fair_pauses(records: list[BidRecord]) -> list[float]:
+    """The pauses we may compare. An opening bid is left out, because its pause is not a tell."""
+    return [record.pause for record in records if record.pause is not None and not record.opening]
+
+
 def make_report(records: list[BidRecord]) -> Report:
     bluffs = [record for record in records if is_bluff(record)]
     honest = [record for record in records if not is_bluff(record)]
     caught = [record for record in bluffs if record.caught]
 
+    bluff_pauses = fair_pauses(bluffs)
+    honest_pauses = fair_pauses(honest)
     bluff_pause = None
     honest_pause = None
-    if len(bluffs) >= MIN_BIDS and len(honest) >= MIN_BIDS:
-        bluff_pause = median(record.pause for record in bluffs)
-        honest_pause = median(record.pause for record in honest)
+    if len(bluff_pauses) >= MIN_BIDS and len(honest_pauses) >= MIN_BIDS:
+        bluff_pause = median(bluff_pauses)
+        honest_pause = median(honest_pauses)
 
     return Report(len(records), len(bluffs), len(caught), bluff_pause, honest_pause)
 

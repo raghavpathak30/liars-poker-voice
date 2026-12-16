@@ -1,12 +1,17 @@
 # Liar's Poker voice opponent
 
-One human plays Liar's Poker against one bot. The voice part is not written yet.
-For now you play in the terminal by typing.
+One human plays Liar's Poker against one bot by talking, in Hindi, English or a mix.
+Voice works in the LiveKit console. There is no web page yet, and the tell report is
+not shown in a game yet. You can also play in the terminal by typing.
 
 ## Run
 
-    uv run python play.py    # play a game
-    uv run pytest            # run all the tests
+    uv run --env-file .env python agent.py console    # play by voice
+    uv run python play.py                             # play by typing
+    uv run pytest                                     # run all the tests
+
+Voice needs a `.env` file with `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`
+and `SARVAM_API_KEY`. Use headphones, so that the bot does not hear itself.
 
 ## Credit
 

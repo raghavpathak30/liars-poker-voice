@@ -17,6 +17,10 @@ def bluff(pause, caught=False):
     return BidRecord(BLUFF, CARDS, pause, caught)
 
 
+def opening(bid, pause):
+    return BidRecord(bid, CARDS, pause, caught=False, opening=True)
+
+
 # --- bluff or honest ---
 
 
@@ -80,6 +84,31 @@ def test_says_which_pause_was_longer(honest_pause, bluff_pause, expected):
     report = make_report([honest(honest_pause)] * 3 + [bluff(bluff_pause)] * 3)
     assert expected in spoken_report(report)
     assert expected in full_report(report)
+
+
+# --- opening bids: the human is also looking at new cards, so the pause is not fair ---
+
+
+def test_opening_bid_is_counted_but_its_pause_is_left_out():
+    records = [honest(1.0)] * 3 + [bluff(2.0)] * 3
+    records += [opening(HONEST, 60.0)] * 5 + [opening(BLUFF, 90.0)] * 5
+    report = make_report(records)
+    assert report.bids == 16
+    assert report.bluffs == 8
+    assert report.honest_pause == 1.0
+    assert report.bluff_pause == 2.0
+
+
+def test_opening_bids_do_not_help_to_reach_three_bids():
+    report = make_report([honest(1.0)] * 3 + [bluff(2.0)] * 2 + [opening(BLUFF, 2.0)])
+    assert report.bluffs == 3
+    assert report.bluff_pause is None
+
+
+def test_bid_without_a_measured_pause_is_counted_but_not_compared():
+    report = make_report([honest(1.0)] * 3 + [bluff(2.0)] * 2 + [bluff(None)])
+    assert report.bluffs == 3
+    assert report.bluff_pause is None
 
 
 # --- the two texts ---
