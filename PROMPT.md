@@ -88,6 +88,8 @@ Keys go in `.env`, and `.env` goes in `.gitignore` before the first commit. The 
 - after "ace high, spades flush", "ace high, hearts flush" is not legal
 - the same bid again is not legal
 
+Note: I planned to write `rules.py` myself, but Claude Code wrote it and I studied it after.
+
 **Step 2: game and bot.** Write `game.py` and `bot.py`.
 - For any claim, the bot estimates the chance that it is true: deal the unknown cards at random 400 times and count.
 - **It reads your bids.** Someone who bids "pair of kings" is more likely to hold a king. So when counting, a random deal's weight is 4 to the power of the number of useful cards the human holds (`USEFUL_CARD = 4`). Count only cards the bid needs: at most 2 for a pair, 2 of each rank for two pair, 3 + 2 for a full house, 5 for a straight or flush. Example: Q-Q-8 gives weight 64 for "queens and eights".
@@ -96,7 +98,7 @@ Keys go in `.env`, and `.env` goes in `.gitignore` before the first commit. The 
 - **It raises to the HIGHEST bid that it believes is at least 50% likely.** Not the lowest.
 - It calls "liar" when the last bid is more likely to be false than its own chosen raise is to be true.
 - About 1 time in 10 it bids something only 20% to 50% likely, so that it also bluffs.
-- If nothing is at least 50% likely, it calls when the last bid has a 35% or higher chance of being false. Otherwise it makes its most likely raise.
+- If nothing is at least 50% likely, it calls when the last bid has a 65% or higher chance of being false (`CALL_DOUBT = 0.65`). Otherwise it makes its most likely raise. This was 35% at first, but the bot called "liar" too often. In 600 bot-against-bot games of 65% against 35%, the 65% side called on 36% of bids, not 62%, and won 48%, so it was about as strong.
 - **It sometimes bluffs instead of calling.** When it is about to call but the last bid is less than 85% likely to be false (`SURE_LIE = 0.85`), then 30% of the time (`BLUFF_INSTEAD_OF_CALL = 0.30`) it raises with a bid that is 20% to 50% likely. If there is no such bid, it calls.
 - Put these numbers at the top of the file, as settings.
 - Measured on 15 December 2026 with a quick throwaway script against the website's bot (2 players, 3 starting cards, website rules, 1,000 games each): this design won 48%. Without reading bids it won 38%. Those numbers are for the old weights (4 and 7). Measure again with my code and my rules before you quote any number.

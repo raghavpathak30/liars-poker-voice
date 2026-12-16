@@ -176,8 +176,8 @@ def test_bluff_is_a_bid_that_is_20_to_50_percent_likely(always_bluff, monkeypatc
     assert move_for(LOW_CARDS, 3, []) == Bid("pair", J)
 
 
-@pytest.mark.parametrize("last_bid_chance, calls", [(0.64, True), (0.66, False)])
-def test_when_nothing_is_likely_it_calls_at_35_percent_doubt(
+@pytest.mark.parametrize("last_bid_chance, calls", [(0.34, True), (0.36, False)])
+def test_when_nothing_is_likely_it_calls_at_65_percent_doubt(
     never_bluff, monkeypatch, last_bid_chance, calls
 ):
     last = Bid("pair", 9)

@@ -14,7 +14,7 @@ USEFUL_CARD = 4  # a deal counts 4 times more for each card the human's bid need
 BELIEVE = 0.50  # raise to the highest bid that is at least this likely
 BLUFF_RATE = 0.10  # how often a raise is a bluff
 BLUFF_LOW = 0.20  # a bluff is at least this likely, and less than BELIEVE
-CALL_DOUBT = 0.35  # with no bid to believe in, call if the last bid is this doubtful
+CALL_DOUBT = 0.65  # with no bid to believe in, call if the last bid is this doubtful
 BLUFF_INSTEAD_OF_CALL = 0.30  # how often the bot bluffs when it was about to call
 SURE_LIE = 0.85  # but if the last bid is this likely to be false, it always calls
 
