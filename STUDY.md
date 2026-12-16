@@ -1,7 +1,7 @@
 # Study guide
 
-Read each file next to this page. Line numbers are correct for the commit that
-added this page. They will move when you change the code.
+Read each file next to this page. Line numbers are correct for the last commit that
+changed this page. They will move when you change the code.
 
 The practice changes have no solutions here. Try each one with a timer, and write
 the test first.
@@ -72,19 +72,26 @@ said count more. Then it raises, bluffs or calls "liar".
 
 **Lines you will most likely be asked about**
 
-1. Line 63: `def choose_move(my_cards: list[Card], human_count: int, bids: list[Bid]) -> Bid | None:`
-   This is the proof that the bot does not cheat. It gets its own cards, a number
-   and the bids. It never gets the game object or the human's cards. `None` means
-   "call liar".
-2. Line 76: `choice = believed[-1]`
+1. Line 76: `my_cards: list[Card], human_count: int, bids: list[Bid]`
+   These are the inputs of `choose_move`, and they are the proof that the bot does
+   not cheat. It gets its own cards, a number and the bids. It never gets the game
+   object or the human's cards. It returns a move, where `None` means "call liar",
+   and how likely it thinks the last bid is.
+2. Line 97: `choice = believed[-1]`
    `believed` holds every legal raise that is at least 50% likely, from low to
    high. The last one is the highest. A high bid gives the human less room.
-3. Line 82: `if believed and doubt > chances[choice]:`
+3. Line 104: `call = doubt > chances[choice]`
    `doubt` is the chance that the last bid is false. The bot calls when that is
    more likely than its own raise being true.
 
-Also know why the numbers 4 and 7 are there (lines 13 and 14), and that the idea
-comes from Kushagra Garg's website.
+Also know these two:
+
+- `USEFUL_CARD` (line 13). A deal counts 4 times more for each card that the
+  human's bid needs, and all the human's bids in the round multiply. So Q-Q-8
+  counts 4 x 4 x 4 = 64 for "queens and eights". The idea of reading bids comes
+  from Kushagra Garg's website, but the weights are different.
+- `BLUFF_INSTEAD_OF_CALL` (line 18). The bot sometimes bluffs when it was about to
+  call "liar", but never when the last bid is at least 85% likely to be false.
 
 **Practice changes**
 
@@ -133,7 +140,7 @@ cards at the end of each round. It makes no decisions about the rules.
 2. Line 70: `except ValueError as error:`
    Unclear words and bids that are not allowed both arrive here. The loop prints
    the reason and asks again.
-3. Line 75: `bid = choose_move(game.hands["bot"], len(game.hands["human"]), game.bids)`
+3. Line 75: `bid, last_chance = choose_move(game.hands["bot"], len(game.hands["human"]), game.bids)`
    The human's cards are counted here, and only the number goes to the bot.
 
 **Practice changes**

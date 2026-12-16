@@ -11,5 +11,5 @@ For now you play in the terminal by typing.
 ## Credit
 
 Kushagra Garg made a website for this game: github.com/USI-27/Liars-Poker.
-The idea that the bot reads your bids, and the numbers 4 and 7 used for it, come
-from that website's bot. The code in this project is new.
+The idea that the bot reads your bids comes from that website's bot. The weights
+are now different, and the code in this project is new.

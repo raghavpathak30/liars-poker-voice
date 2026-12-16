@@ -72,9 +72,10 @@ def human_move(game: Game) -> bool:
 
 
 def bot_move(game: Game) -> None:
-    bid = choose_move(game.hands["bot"], len(game.hands["human"]), game.bids)
+    bid, last_chance = choose_move(game.hands["bot"], len(game.hands["human"]), game.bids)
     if bid is None:
         call_liar(game, "bot")
+        print(f"  The bot thought this bid was {last_chance:.0%} likely to be true.")
     else:
         game.make_bid("bot", bid)
         print(f"Bot bids: {describe(bid)}")
