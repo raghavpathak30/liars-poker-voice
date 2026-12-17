@@ -578,6 +578,35 @@ def test_clear_bid_is_played_without_the_model(liars_agent, monkeypatch):
     assert liars_agent.heard == ""
 
 
+@pytest.mark.parametrize("words, bid", [
+    ("pair of nines and pair of seven.", Bid("two_pair", 9, 7)),  # heard in the first real game
+    ("Pair of sevens and a pair of nines", Bid("two_pair", 9, 7)),
+    ("pair of kings और pair of S", Bid("two_pair", A, K)),
+    ("नौ का जोड़ा और सात का जोड़ा", Bid("two_pair", 9, 7)),
+    ("pair of nines and pair of nines", Bid("pair", 9)),  # the same rank twice
+])
+def test_pair_of_x_and_pair_of_y_is_two_pair(words, bid):
+    assert read_words(hear_ace(words)) == bid
+
+
+@pytest.mark.parametrize("words", [
+    "pair of nines, pair of sevens",  # without "and", the player may have changed their mind
+    "pair of nines and pair of sevens and pair of kings",
+])
+def test_other_words_with_more_than_one_pair_are_asked_again(words):
+    with pytest.raises(ValueError, match=SAY_AGAIN):
+        read_words(words)
+
+
+@pytest.mark.parametrize("args", [
+    ("two_pair", "nine", "seven", None),
+    ("pair", "nine", "seven", None),
+    ("pair", "nine", None, None),  # the model may see only a pair
+])
+def test_two_pair_is_also_read_when_the_model_is_asked(args):
+    assert read_bid(*args, "Okay then pair of nines and pair of seven.") == Bid("two_pair", 9, 7)
+
+
 def test_clear_liar_is_played_without_the_model(liars_agent):
     liars_agent.voice.game.bids = [Bid("pair", 9)]
     assert hear(liars_agent, "झूठ!") is False

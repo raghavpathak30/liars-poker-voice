@@ -225,6 +225,9 @@ def parts_said(text: str) -> tuple[list[str], list[int], list[str], bool]:
             high = True  # "is hi" may be an ace, so the bot asks for the rank. "Hi" is a greeting.
         elif not (rank or suit or word == "|" or word in SMALL_WORDS):
             all_known = False
+    # "Pair of nines and pair of sevens" is two pair. Each "|" in `said` is one "pair" here.
+    if hands == ["pair"] and len(ranks) == 2 and re.search(r"\|.* (and|और) .*\|", said):
+        hands = ["two_pair"]
     # "high" also belongs to a straight or a flush. With a suit, the word "flush" is still to come.
     if high and not suits and not {"straight", "flush", "straight_flush"} & set(hands):
         hands.append("high_card")
@@ -294,6 +297,8 @@ def read_bid(
     if hand not in HANDS:
         raise UnfinishedBid("Which hand?")
     hands, ranks, suits, _ = parts_said(heard)
+    if hand == "pair" and hands == ["two_pair"] and len(ranks) == 2:
+        return build_bid("two_pair", ranks, suits)  # "pair of nines and pair of sevens"
     if hands not in ([], [hand]) or fits_two_bids([hand], ranks, suits):
         raise ValueError(SAY_AGAIN)
     said = drop_counts(words_in(heard))
