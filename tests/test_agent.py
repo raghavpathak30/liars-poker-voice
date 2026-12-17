@@ -369,14 +369,18 @@ def test_records_are_kept_when_a_new_game_starts(monkeypatch):
 def liars_agent(monkeypatch, tmp_path):
     said = []
 
-    def say(line, *, audio, add_to_chat_ctx):
+    can_interrupt = []
+
+    def say(line, *, audio, add_to_chat_ctx, allow_interruptions):
         assert add_to_chat_ctx is False  # the spoken line never goes to the model
         said.append(line)
+        can_interrupt.append(allow_interruptions)
 
     monkeypatch.setattr(LiarsPokerAgent, "session", SimpleNamespace(say=say))
     liar = LiarsPokerAgent(Speaker(tts=None, folder=None), TurnLog(tmp_path / "log" / "turns.jsonl"))
     liar.voice = voice_game()
     liar.said = said
+    liar.can_interrupt = can_interrupt
     return liar
 
 
@@ -612,6 +616,50 @@ def test_clear_liar_is_played_without_the_model(liars_agent):
     assert hear(liars_agent, "झूठ!") is False
     assert liars_agent.voice.last_result is not None
     assert liars_agent.said[0].startswith("You call liar.")
+
+
+@pytest.mark.parametrize("words", ["What are my cards?", "repeat my cards", "मेरे पत्ते", "मेरे पत्ते बताओ।"])
+def test_my_cards_are_said_without_the_model(liars_agent, words):
+    assert hear(liars_agent, words) is False  # nothing goes to the model
+    assert liars_agent.said == ["Your cards: king of spades, nine of hearts, four of diamonds."]
+    assert liars_agent.can_interrupt == [False]
+    assert liars_agent.voice.game.bids == []
+    assert liars_agent.heard == ""
+    (line,) = logged(liars_agent)
+    assert line["understood"] == "my cards"
+    assert cards_named_in(json.dumps(line)) == set()
+
+
+def test_my_cards_are_never_saved_on_disk(liars_agent, monkeypatch):
+    asked = []
+    monkeypatch.setattr(liars_agent.speaker, "frames", asked.append)
+    hear(liars_agent, "What are my cards?")
+    ((_, may_save),) = asked[0]
+    assert may_save is False
+
+
+def test_question_about_my_cards_drops_an_unfinished_bid(waiting):
+    async def talk():
+        await waiting.turn("hearts flush")
+        await waiting.turn("What are my cards?")
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert len(waiting.said) == 1 and waiting.said[0].startswith("Your cards:")
+
+
+@pytest.mark.parametrize("words", [
+    "my cards are king of hearts and nine of spades", "pair of kings, look at my cards", "liar, show my cards",
+])
+def test_other_words_about_my_cards_are_not_this_question(liars_agent, words):
+    hear(liars_agent, words)
+    assert not any(line.startswith("Your cards:") for line in liars_agent.said)
+
+
+def test_other_lines_can_still_be_interrupted(liars_agent, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", K))
+    hear(liars_agent, "pair of nines")
+    assert liars_agent.can_interrupt == [True]
 
 
 def test_words_for_two_bids_change_nothing_and_are_forgotten(liars_agent):
@@ -1203,7 +1251,7 @@ def test_lines_with_my_cards_are_never_saved(liars_agent, tmp_path, monkeypatch,
     monkeypatch.setattr(speaker, "save", lambda line, frames: (saved.append(line), real_save(line, frames)))
     sounds = []
 
-    def say(line, *, audio, add_to_chat_ctx):
+    def say(line, *, audio, add_to_chat_ctx, allow_interruptions):
         async def listen():
             return [frame async for frame in audio]
 

@@ -331,6 +331,13 @@ def is_clear_liar(heard: str) -> bool:
     return said_one_of(CLEAR_LIAR, heard) and all(word in CLEAR_LIAR + small for word in words)
 
 
+def asks_for_my_cards(words: str) -> bool:
+    """"What are my cards?" Not "my cards are king of hearts", and not a bid or "liar"."""
+    asked = re.search("my card|मेरे पत्ते", " ".join(words_in(words)))
+    hands, ranks, suits, _ = parts_said(words)
+    return bool(asked) and not (hands or ranks or suits or said_one_of(LIAR_SAID, words))
+
+
 def hide_cards(heard: str, read_as: str = "") -> str:
     """Replace every rank and suit by "[card]", for the log. A clear bid is kept as it is.
 
@@ -567,7 +574,7 @@ class LiarsPokerAgent(Agent):
 
     def remember(self, words: str) -> None:
         """Join the words to an unfinished bid, unless the player starts a different move."""
-        if said_one_of(LIAR_SAID + NEW_GAME_SAID, words):
+        if said_one_of(LIAR_SAID + NEW_GAME_SAID, words) or asks_for_my_cards(words):
             self.forget_words()
         self.really_heard = f"{self.really_heard} {words}".strip()
         self.heard = hear_ace(f"{self.heard} {hear_ace(words, self.asked_rank)}".strip())
@@ -583,6 +590,8 @@ class LiarsPokerAgent(Agent):
         self.log.words(new_message.metrics.get("stopped_speaking_at", time.time()))
         if is_clear_liar(self.heard):
             self.play(self.say_liar)
+        elif asks_for_my_cards(self.heard):
+            self.play(self.say_my_cards)
         elif parts_said(self.heard)[-1]:
             self.play_bid(lambda: read_words(self.heard))
         else:
@@ -654,13 +663,17 @@ class LiarsPokerAgent(Agent):
 
     def speak(self, text: str) -> None:
         """Print and play a text for the player. It is kept out of the model's history."""
+        # LiveKit drops what the player says during a line that cannot be interrupted.
+        can_interrupt = text != MY_CARDS
         lines = [(self.voice.for_player(line), line != MY_CARDS) for line in text.split("\n")]
         audio = self.speaker.frames(lines)  # the line with the player's cards is not saved
         text = " ".join(line for line, _ in lines)
         self.print_screen(text)
         self.log.answered(hide_cards(self.really_heard, self.heard), self.understood)
         self.asked_rank = text == "Which rank?"
-        self.session.say(text, audio=audio, add_to_chat_ctx=False)
+        self.session.say(
+            text, audio=audio, add_to_chat_ctx=False, allow_interruptions=can_interrupt
+        )
 
     def print_screen(self, line: str) -> None:
         """Only for the human, on their own screen. Nothing here goes to the model."""
@@ -729,6 +742,10 @@ class LiarsPokerAgent(Agent):
     def say_last_bid(self) -> str:
         self.understood = "last bid"
         return self.voice.repeat_last_bid()
+
+    def say_my_cards(self) -> str:
+        self.understood = "my cards"
+        return MY_CARDS
 
     def say_liar(self) -> str:
         if not said_one_of(LIAR_SAID, self.heard):
