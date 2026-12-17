@@ -10,7 +10,7 @@ import sys
 from livekit.agents import APIError
 from livekit.agents.utils import http_context
 
-from agent import AUDIO_FOLDER, Speaker, bot_bid_line, make_tts
+from agent import AUDIO_FOLDER, NO_CREDITS, Speaker, bot_bid_line, is_out_of_credits, make_tts
 from bot import all_bids
 
 RUPEES_PER_1000_CHARACTERS = 2
@@ -28,6 +28,8 @@ async def make(lines: list[str]) -> None:
             try:
                 await speaker.prepare(line)
             except APIError as error:
+                if is_out_of_credits(error):
+                    sys.exit(NO_CREDITS)
                 sys.exit(f"Stopped at line {number}, {line!r}: {error}")
             print(f"{number}/{len(lines)} {line}")
 

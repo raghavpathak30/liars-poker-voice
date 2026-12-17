@@ -6,9 +6,12 @@ into one tool call. It never gets anyone's hidden cards.
 """
 
 import asyncio
+import atexit
 import hashlib
 import json
+import os
 import re
+import signal
 import time
 import wave
 from pathlib import Path
@@ -63,6 +66,8 @@ TTS_SETTINGS = {
 }
 AUDIO_FOLDER = Path(__file__).parent / "audio_cache"  # spoken lines are saved here and used again
 LOG_FILE = Path(__file__).parent / "turns.jsonl"  # one line per turn, with no card values
+
+NO_CREDITS = "Sarvam credits are finished"
 
 # Stands for the player's cards. It is always a line of its own, and that line is never saved.
 MY_CARDS = "{my cards}"
@@ -324,6 +329,14 @@ def clean_tool_name(name: str) -> str:
     return name.split("<")[0].strip()
 
 
+def is_out_of_credits(error) -> bool:
+    return getattr(error, "status_code", None) == 402
+
+
+def stop_program() -> None:
+    os.kill(os.getpid(), signal.SIGINT)  # the same as Ctrl+C, so the console closes cleanly
+
+
 def make_tts() -> sarvam.TTS:
     return sarvam.TTS(**TTS_SETTINGS)
 
@@ -404,8 +417,10 @@ class Speaker:
         for line in COMMON_LINES:
             try:
                 await self.prepare(line)
-            except APIError:
-                pass  # it is made later, when it is needed
+            except APIError as error:
+                if is_out_of_credits(error):
+                    return
+                # After other errors, the line is made later, when it is needed.
 
 
 class VoiceGame:
@@ -498,20 +513,25 @@ class LiarsPokerAgent(Agent):
         self.understood: str | None = None  # the move that was read from the words, for the log
         self.voice = VoiceGame()
         self.heard = ""  # the player's words that are not answered yet
+        self.stopping = False  # True after error 402
         self.waiting: asyncio.Task | None = None  # runs while an unfinished bid gets more time
 
     async def on_enter(self) -> None:
         self.session.on("agent_state_changed", self.log.bot_state)
         self.session.on("user_state_changed", self.log.player_state)
-        self.session.on("error", self.log_error)
+        self.session.on("error", self.on_error)
         self.session.on("close", lambda _: self.log.close())
         self.speak(self.voice.start_text())
 
-    def log_error(self, event) -> None:
-        """Only the kind of error, because the full text could hold anything."""
+    def on_error(self, event) -> None:
+        """Log only the kind of error, because the full text could hold anything."""
         error = getattr(event.error, "error", event.error)
         status = getattr(error, "status_code", "")
         self.log.error(f"{type(event.source).__name__} {type(error).__name__} {status}".strip())
+        if is_out_of_credits(error) and not self.stopping:
+            self.stopping = True
+            atexit.register(print, f"\n{NO_CREDITS}")  # last, below LiveKit's own error text
+            stop_program()
 
     def remember(self, words: str) -> None:
         """Join the words to an unfinished bid, unless the player starts a different move."""

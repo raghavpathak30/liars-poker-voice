@@ -23,7 +23,7 @@ from agent import (
     read_words,
 )
 from bot import all_bids
-from livekit.agents import APIError, StopResponse
+from livekit.agents import APIError, APIStatusError, StopResponse
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.rtc import AudioFrame
 from play import show
@@ -821,6 +821,78 @@ def test_log_never_has_my_cards_or_the_bots_cards(liars_agent, seed):
     for line in lines:
         assert cards_named_in(json.dumps(line, ensure_ascii=False)) == set()
         assert set(line) == {"time", "heard", "understood", "pause", "silence_wait", "llm", "voice", "total", "error"}
+
+
+# --- when the Sarvam credits are finished ---
+
+
+def service_error(status):
+    """An error as LiveKit reports it, for speech to text, the model or the voice."""
+    error = APIStatusError("No credits available.", status_code=status)
+    return SimpleNamespace(error=SimpleNamespace(error=error), source=SimpleNamespace())
+
+
+@pytest.fixture
+def stops(monkeypatch):
+    stops = []
+    monkeypatch.setattr(agent, "stop_program", lambda: stops.append("stop"))
+    return stops
+
+
+def test_error_402_prints_one_clear_line_and_stops_once(liars_agent, stops, monkeypatch, capsys):
+    monkeypatch.setattr(agent.atexit, "register", lambda show, text: show(text))  # exit now
+    liars_agent.on_error(service_error(402))
+    liars_agent.on_error(service_error(402))  # the voice and the model fail at the same time
+    assert capsys.readouterr().out.count("Sarvam credits are finished") == 1
+    assert stops == ["stop"]
+    assert "402" in logged(liars_agent)[0]["error"]
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_other_errors_do_not_stop_the_program(liars_agent, stops, capsys, status):
+    liars_agent.on_error(service_error(status))
+    assert "credits" not in capsys.readouterr().out
+    assert stops == []
+    assert str(status) in logged(liars_agent)[0]["error"]
+
+
+class NoCreditsStream:
+    """Sarvam refuses every line."""
+
+    def __init__(self, log):
+        self.log = log
+
+    def push_text(self, text):
+        self.log.append(text)
+
+    def end_input(self):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        pass
+
+    async def __aiter__(self):
+        raise APIStatusError("No credits available.", status_code=402)
+        yield
+
+
+def test_common_lines_stop_at_the_first_402(tmp_path):
+    asked = []
+    speaker = Speaker(SimpleNamespace(stream=lambda: NoCreditsStream(asked)), tmp_path)
+    asyncio.run(speaker.prepare_common_lines())
+    assert len(asked) == 1
+
+
+def test_script_stops_at_the_first_402(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(make_audio, "AUDIO_FOLDER", tmp_path)
+    monkeypatch.setattr(make_audio, "make_tts", lambda: SimpleNamespace(stream=lambda: NoCreditsStream(asked)))
+    with pytest.raises(SystemExit, match="^Sarvam credits are finished$"):
+        make_audio.main(["--make"])
+    assert len(asked) == 1
 
 
 # --- the audio of a line ---
