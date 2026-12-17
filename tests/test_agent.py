@@ -8,11 +8,21 @@ from types import SimpleNamespace
 import pytest
 
 import agent
-from agent import LiarsPokerAgent, Speaker, VoiceGame, clean_tool_name, missing_part, read_bid
+from agent import (
+    SAY_AGAIN,
+    LiarsPokerAgent,
+    Speaker,
+    UnfinishedBid,
+    VoiceGame,
+    clean_tool_name,
+    is_clear_liar,
+    read_bid,
+    read_words,
+)
 from livekit.agents import StopResponse
 from livekit.agents.llm import ChatContext, ChatMessage
 from play import show
-from rules import Bid, Card, make_deck
+from rules import HANDS, SUITS, Bid, Card, describe, is_valid, make_deck
 
 J, Q, K, A = 11, 12, 13, 14
 
@@ -71,7 +81,20 @@ def test_full_house_is_never_reordered():
 
 
 def test_parts_that_the_hand_does_not_need_are_dropped():
-    assert read_bid("pair", "king", "9", "spades", "kings nines spades") == Bid("pair", K)
+    assert read_bid("pair", "king", "9", "spades", "kings spades") == Bid("pair", K)
+
+
+@pytest.mark.parametrize("args, heard", [
+    (("pair", "king", None, None), "pair of kings या nines"),
+    (("pair", "king", None, None), "pair of kings नहीं nines"),
+    (("pair", "king", None, None), "pair या three of a kind, kings"),
+    (("flush", "ace", None, "spades"), "ace flush spades या hearts"),
+    (("two_pair", "king", "nine", None), "two pair kings nines या fours"),
+    (("three_of_a_kind", "king", None, None), "मेरे पास pair of kings"),  # not the hand that was said
+])
+def test_words_that_fit_two_bids_are_asked_again_even_if_the_model_picks_one(args, heard):
+    with pytest.raises(ValueError, match=SAY_AGAIN):
+        read_bid(*args, heard)
 
 
 @pytest.mark.parametrize("args, heard, question", [
@@ -110,18 +133,86 @@ def test_unclear_bid_gets_a_question(args, heard, question):
     ("I bid", "Which hand?"),
 ])
 def test_unfinished_bid_is_seen_by_code(words, question):
-    assert missing_part(words) == question
+    with pytest.raises(UnfinishedBid) as error:
+        read_words(words)
+    assert str(error.value) == question
+
+
+# --- code reads a complete bid without the model ---
+
+
+@pytest.mark.parametrize("words, bid", [
+    ("Pair of nines.", Bid("pair", 9)),
+    ("1 pair. Kings.", Bid("pair", K)),
+    ("pair of 2s", Bid("pair", 2)),
+    ("बादशाह का जोड़ा।", Bid("pair", K)),
+    ("मैं बोलता हूँ pair of tens", Bid("pair", 10)),
+    ("2 pair, kings and threes.", Bid("two_pair", K, 3)),
+    ("two pair, threes and kings", Bid("two_pair", K, 3)),
+    ("Three of a kind, सात।", Bid("three_of_a_kind", 7)),
+    ("three of a kind, threes", Bid("three_of_a_kind", 3)),
+    ("4 of a kind, aces.", Bid("four_of_a_kind", A)),
+    ("Full house, queens and fours.", Bid("full_house", Q, 4)),
+    ("Full house, fours and queens.", Bid("full_house", 4, Q)),  # the first one is the three
+    ("Straight, nine high.", Bid("straight", 9)),
+    ("Ace High, Spades Flush.", Bid("flush", A, suit="spades")),
+    ("flush, ace of spades", Bid("flush", A, suit="spades")),
+    ("Nine high, clubs straight flush.", Bid("straight_flush", 9, suit="clubs")),
+    ("Jack hi!", Bid("high_card", J)),
+    ("straight. 9 हाय।", Bid("straight", 9)),  # how "high" was really heard once
+    ("high card king", Bid("high_card", K)),
+])
+def test_code_reads_a_complete_bid(words, bid):
+    assert read_words(words) == bid
+
+
+def every_bid():
+    for hand in HANDS:
+        for rank in range(2, 15):
+            for second in (range(2, 15) if hand in ("two_pair", "full_house") else [None]):
+                for suit in (SUITS if hand in ("flush", "straight_flush") else [None]):
+                    if is_valid(bid := Bid(hand, rank, second, suit)):
+                        yield bid
+
+
+def test_code_reads_every_bid_in_the_words_the_bot_uses():
+    """Players copy the bot's words, such as "full house, three twos and two threes"."""
+    assert [bid for bid in every_bid() if read_words(describe(bid)) != bid] == []
 
 
 @pytest.mark.parametrize("words", [
-    "pair of kings", "Two pair, kings and threes.", "three of a kind, threes", "Jack hi!",
-    "ace high, spades flush", "Full house, queens and fours.", "बादशाह का जोड़ा",
-    "3 इक्के", "two kings",  # complete without a hand word
-    "liar", "झूठ! मैं नहीं मानता।", "new game", "last bid क्या थी?", "Yes.", "हाँ।", "okay", "hi", "",
-    "what is a pair?",  # a question, not a bid
+    "pair of kings and nines",  # pair of kings, pair of nines, or two pair
+    "pair, three of a kind, kings",
+    "pair, ace high",
+    "two pair, kings, nines and fours",
+    "flush, ace of spades, hearts",
+    "straight, nine high, clubs",  # a straight or a straight flush
 ])
-def test_other_words_are_not_an_unfinished_bid(words):
-    assert missing_part(words) is None
+def test_words_that_fit_two_bids_are_asked_again(words):
+    with pytest.raises(ValueError, match=SAY_AGAIN):
+        read_words(words)
+
+
+@pytest.mark.parametrize("words", [
+    "3 इक्के", "two kings", "full house, दो fours और तीन queens",  # numbers that count cards
+    "pair of kings नहीं", "not a pair of kings", "S high spades flush.", "pair of kings and S", "क्या pair of kings?",
+    "liar", "झूठ! मैं नहीं मानता।", "new game", "last bid क्या थी?", "Yes.", "हाँ।", "okay", "hi", "हाय", "",
+    "what is a pair?",
+])
+def test_code_leaves_other_words_to_the_model(words):
+    assert read_words(words) is None
+
+
+@pytest.mark.parametrize("words, clear", [
+    ("liar", True), ("Liar!", True), ("झूठ।", True), ("झूठ! मैं नहीं मानता।", True),
+    ("तुम झूठे हो", True), ("I call liar", True), ("jhooth", True), ("liar liar", True),
+    ("मैं झूठ नहीं बोल रहा", False),  # "I am not lying"
+    ("झूठ नहीं है", False),
+    ("not a liar", False), ("I believe you", False), ("who is the liar?", False),
+    ("pair of kings, liar", False), ("pair of kings", False), ("Yes.", False), ("", False),
+])
+def test_only_a_clear_liar_is_called_without_the_model(words, clear):
+    assert is_clear_liar(words) is clear
 
 
 @pytest.mark.parametrize("args, heard", [
@@ -303,7 +394,6 @@ def test_an_answer_completes_the_bid(liars_agent, monkeypatch):
     bot_will(monkeypatch, Bid("pair", A))
     liars_agent.heard = "एक pair"
     hear(liars_agent, "Kings.")
-    asyncio.run(liars_agent.make_bid(None, "pair", "king"))
     assert liars_agent.voice.game.bids[0] == Bid("pair", K)
 
 
@@ -473,10 +563,38 @@ def test_model_gets_only_the_new_words(liars_agent, monkeypatch):
     assert sent[1] == [("system", agent.INSTRUCTIONS), ("user", "what is a pair?")]
 
 
-@pytest.mark.parametrize("words", ["liar", "new game"])
+def test_clear_bid_is_played_without_the_model(liars_agent, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", K))
+    assert hear(liars_agent, "Pair of nines.") is False  # nothing goes to the model
+    assert liars_agent.voice.game.bids == [Bid("pair", 9), Bid("pair", K)]
+    assert liars_agent.said == ["You bid pair of nines. I bid pair of kings."]
+    assert liars_agent.heard == ""
+
+
+def test_clear_liar_is_played_without_the_model(liars_agent):
+    liars_agent.voice.game.bids = [Bid("pair", 9)]
+    assert hear(liars_agent, "झूठ!") is False
+    assert liars_agent.voice.last_result is not None
+    assert liars_agent.said[0].startswith("You call liar.")
+
+
+def test_words_for_two_bids_change_nothing_and_are_forgotten(liars_agent):
+    assert hear(liars_agent, "pair of kings and nines") is False
+    assert liars_agent.voice.game.bids == []
+    assert liars_agent.said == [SAY_AGAIN]
+    assert liars_agent.heard == ""
+
+
+def test_bid_that_is_too_low_is_refused_without_the_model(liars_agent):
+    liars_agent.voice.game.bids = [Bid("pair", K)]
+    assert hear(liars_agent, "pair of nines") is False
+    assert "not higher" in liars_agent.said[0]
+
+
+@pytest.mark.parametrize("words", ["I don't believe you", "new game"])
 def test_a_new_move_drops_the_unfinished_bid(liars_agent, words):
     liars_agent.heard = "एक pair"
-    hear(liars_agent, words)
+    assert hear(liars_agent, words) is True
     assert liars_agent.heard == words
 
 
@@ -510,7 +628,9 @@ def waiting(liars_agent, monkeypatch):
     return liars_agent
 
 
-def test_player_who_goes_on_is_not_asked_anything(waiting):
+def test_player_who_goes_on_is_not_asked_anything(waiting, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", K))
+
     async def talk():
         assert await waiting.turn("two pair, kings and...") is False  # not sent to the model
         await asyncio.sleep(0.05)
@@ -518,8 +638,8 @@ def test_player_who_goes_on_is_not_asked_anything(waiting):
         await asyncio.sleep(0.3)
 
     asyncio.run(talk())
-    assert waiting.heard == "two pair, kings and... threes"
-    assert not any(line.endswith("?") for line in waiting.said)
+    assert waiting.voice.game.bids[0] == Bid("two_pair", K, 3)
+    assert len(waiting.said) == 1  # the bot's answer to the whole bid, and no question
 
 
 def test_player_who_stops_is_asked_once_for_the_missing_part(waiting):

@@ -1,7 +1,8 @@
 """The voice agent. Run: uv run --env-file .env python agent.py console
 
-Code decides and speaks every line. The model sees only the player's current words
-and turns them into one tool call. It never gets anyone's hidden cards.
+Code decides and speaks every line. Code also reads every clear bid and every clear "liar".
+The model is used only for other words: it sees the player's current words and turns them
+into one tool call. It never gets anyone's hidden cards.
 """
 
 import asyncio
@@ -48,6 +49,8 @@ You do not know anyone's cards."""
 # Stands for the player's cards in a line. Only the player's own copy is filled in.
 MY_CARDS = "{my cards}"
 
+SAY_AGAIN = "Please say the whole bid again."  # the words fit two different bids
+
 # Short lines that are always the same. Their audio is made once, when the agent starts.
 COMMON_LINES = [
     "Your turn. No bid yet.",
@@ -57,6 +60,7 @@ COMMON_LINES = [
     "Which suit?",
     "Which two ranks?",
     "And the second rank?",
+    SAY_AGAIN,
     "That bid is not higher than the last one.",
     "There is no bid to call yet.",
     "The game is over.",
@@ -105,12 +109,14 @@ SMALL_WORDS = ["a", "an", "the", "of", "and", "with", "i", "my", "bid", "say", "
 # the player made a bid. Both cost the player a lot, so one of these words must be said.
 LIAR_SAID = ["liar", "lie", "lying", "bluff", "bluffing", "believe", "jhooth", "लायर",
              "झूठ", "झूठा", "झूठे", "झूठी", "मानता", "मानती", "यकीन"]
+# "believe" is not here, because of "I believe you".
+CLEAR_LIAR = ["liar", "jhooth", "लायर", "झूठ", "झूठा", "झूठे", "झूठी"]
 NEW_GAME_SAID = ["new", "again", "restart", "start", "नया", "नई", "नयी", "फिर", "दोबारा", "शुरू"]
 
 def words_in(text: str) -> list[str]:
     """Lower-case words without punctuation. "Nines" becomes "nine", and "9s" becomes "9"."""
     words = re.split(r"[\s\-'’\".,;:!?।]+", text.lower())
-    return [word.removesuffix("s") for word in words if word]
+    return [word.removesuffix("s") or word for word in words if word]  # a lone "S" may be an ace
 
 
 def said_one_of(names: list[str], text: str) -> bool:
@@ -129,7 +135,7 @@ def drop_counts(words: list[str]) -> list[str]:
         else:
             kept.append(word)
             next_word = word
-    return kept
+    return kept[::-1]
 
 
 def find_said(value: str | None, table: dict, said: list[str]):
@@ -140,8 +146,11 @@ def find_said(value: str | None, table: dict, said: list[str]):
     return None
 
 
-def parts_said(text: str) -> tuple[list[str], list[int], list[str]] | None:
-    """The hands, ranks and suits in the player's words. None if there is any word code does not know."""
+def parts_said(text: str) -> tuple[list[str], list[int], list[str], bool]:
+    """The different hands, ranks and suits in the player's words.
+
+    The last value is True if code knows every word. If not, only the model may judge the words.
+    """
     said = " ".join(words_in(text))
     hands = []
     for hand, names in HAND_SAID:
@@ -149,9 +158,11 @@ def parts_said(text: str) -> tuple[list[str], list[int], list[str]] | None:
         if found:
             hands.append(hand)
 
-    words = said.split()
-    if len(drop_counts(words)) < len(words):
-        return None  # "three queens": left to the model
+    words = drop_counts(said.split())
+    # A number that counts cards ("three queens") is left to the model. Only the bot's own
+    # words for a full house are read here: "three queens and two fours".
+    bots_words = re.search(r"(three|3|तीन) \S+ ((and|और) )?(two|2|दो) \S", said)
+    all_known = len(words) == len(said.split()) > 0 or bool(hands == ["full_house"] and bots_words)
     ranks, suits, high = [], [], False
     for word in words:
         rank = next((rank for rank, names in RANK_SAID.items() if word in names), None)
@@ -160,14 +171,23 @@ def parts_said(text: str) -> tuple[list[str], list[int], list[str]] | None:
             ranks.append(rank)
         elif suit and suit not in suits:
             suits.append(suit)
-        elif word == "high" or (word == "hi" and ranks):
+        elif word == "high" or (word in ("hi", "हाय", "हाई") and ranks):
             high = True
         elif not (rank or suit or word == "|" or word in SMALL_WORDS):
-            return None
+            all_known = False
     # "high" also belongs to a straight or a flush. With a suit, the word "flush" is still to come.
     if high and not suits and not {"straight", "flush", "straight_flush"} & set(hands):
         hands.append("high_card")
-    return hands, ranks, suits
+    return hands, ranks, suits, all_known
+
+
+def fits_two_bids(hands: list, ranks: list, suits: list) -> bool:
+    """Did the player name more hands, ranks or suits than one bid can have?"""
+    most_ranks = 2 if {"two_pair", "full_house"} & set(hands) else 1
+    straight_or_straight_flush = hands == ["straight"] and suits
+    return bool(
+        len(hands) > 1 or len(ranks) > most_ranks or len(suits) > 1 or straight_or_straight_flush
+    )
 
 
 def question_for(hand: str | None, ranks: list, suits: list) -> str | None:
@@ -183,43 +203,65 @@ def question_for(hand: str | None, ranks: list, suits: list) -> str | None:
     return None
 
 
-def missing_part(text: str) -> str | None:
-    """The question to ask if these words are the start of a bid. None for all other words."""
-    parts = parts_said(text) if text.strip() else None
-    if parts is None or len(parts[0]) > 1:
-        return None
-    hands, ranks, suits = parts
-    return question_for(hands[0] if hands else None, ranks, suits)
-
-
 class UnfinishedBid(ValueError):
     """A part of the bid is missing. The message is the question to ask."""
 
 
-def read_bid(
-    hand: str, rank: str | None, second_rank: str | None, suit: str | None, heard: str
-) -> Bid:
-    """Turn the model's words into a bid. If a part is missing, raise UnfinishedBid."""
-    if hand not in HANDS:
-        raise UnfinishedBid("Which hand?")
-    said = drop_counts(words_in(heard))
-    first = find_said(rank, RANK_SAID, said)
-    second = find_said(second_rank, RANK_SAID, said)
-    said_suit = find_said(suit, SUIT_SAID, said)
-
-    ranks = [rank for rank in (first, second) if rank]
-    if first == second:
-        ranks = ranks[:1]
-    question = question_for(hand, ranks, [said_suit] if said_suit else [])
+def build_bid(hand: str | None, ranks: list, suits: list) -> Bid:
+    """Make the bid from its parts. If a part is missing, raise UnfinishedBid."""
+    question = question_for(hand, ranks, suits)
     if question:
         raise UnfinishedBid(question)
     if hand == "two_pair":
         return Bid(hand, max(ranks), min(ranks))
     if hand == "full_house":
-        return Bid(hand, first, second)
+        return Bid(hand, ranks[0], ranks[1])  # the first rank is the three
     if hand in ("flush", "straight_flush"):
-        return Bid(hand, first, suit=said_suit)
-    return Bid(hand, first)
+        return Bid(hand, ranks[0], suit=suits[0])
+    return Bid(hand, ranks[0])
+
+
+def read_words(heard: str) -> Bid | None:
+    """Read a bid without the model. None if code does not know every word.
+
+    Raises UnfinishedBid if a part is missing, and ValueError if the words fit two bids.
+    """
+    hands, ranks, suits, all_known = parts_said(heard)
+    if not all_known:
+        return None
+    if fits_two_bids(hands, ranks, suits):
+        raise ValueError(SAY_AGAIN)
+    return build_bid(hands[0] if hands else None, ranks, suits)
+
+
+def read_bid(
+    hand: str, rank: str | None, second_rank: str | None, suit: str | None, heard: str
+) -> Bid:
+    """Turn the model's words into a bid, and check them against what the player said.
+
+    Raises UnfinishedBid if a part is missing, and ValueError if the player's words fit two bids.
+    """
+    if hand not in HANDS:
+        raise UnfinishedBid("Which hand?")
+    hands, ranks, suits, _ = parts_said(heard)
+    if hands not in ([], [hand]) or fits_two_bids([hand], ranks, suits):
+        raise ValueError(SAY_AGAIN)
+    said = drop_counts(words_in(heard))
+    first = find_said(rank, RANK_SAID, said)
+    second = find_said(second_rank, RANK_SAID, said)
+    said_suit = find_said(suit, SUIT_SAID, said)
+    model_ranks = [rank for rank in (first, second) if rank]
+    if first == second:
+        model_ranks = model_ranks[:1]
+    return build_bid(hand, model_ranks, [said_suit] if said_suit else [])
+
+
+def is_clear_liar(heard: str) -> bool:
+    """Is this only "liar"? "I am not lying" and "liar, pair of kings" are left to the model."""
+    heard = re.sub("नहीं (मानता|मानती)", "", " ".join(words_in(heard)))  # "I don't believe it"
+    words = heard.split()
+    small = ["i", "call", "that", "a", "मैं", "यह", "ये", "है", "तुम", "हो"]
+    return said_one_of(CLEAR_LIAR, heard) and all(word in CLEAR_LIAR + small for word in words)
 
 
 def clean_tool_name(name: str) -> str:
@@ -358,13 +400,16 @@ class LiarsPokerAgent(Agent):
         self.heard = f"{self.heard} {words}".strip()
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
-        """The player stopped talking. An unfinished bid is kept, and is not sent to the model."""
+        """The player stopped talking. Only words that code cannot read go on to the model."""
         self.stop_waiting()  # the player went on
         self.remember(new_message.text_content or "")
-        question = missing_part(self.heard)
-        if question:
-            self.ask_later(question)
-            raise StopResponse()
+        if is_clear_liar(self.heard):
+            self.play(self.voice.human_calls_liar)
+        elif parts_said(self.heard)[-1]:
+            self.play(lambda: self.voice.human_bid(read_words(self.heard)))
+        else:
+            return
+        raise StopResponse()
 
     def stop_waiting(self) -> None:
         if self.waiting:
