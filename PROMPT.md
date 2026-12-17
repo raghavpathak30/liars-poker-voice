@@ -8,7 +8,7 @@ All the rules in section 2 were confirmed by Raghav on 15 December 2026.
 
 Build a voice opponent for Liar's Poker, the college version played with cards and no money. One human plays against one bot by talking, in Hindi, English or a mix.
 
-After each game, it gives the human a "tell report": how often they bluffed and how often they were caught. After enough bids, usually a few games, it also says whether they paused longer before a bluff than before an honest bid.
+After each game, it gives the human a "tell report": how often they bluffed and how often they were caught. After enough bids, usually a few games, it also gives their middle pause before bluffs and before honest bids.
 
 My friend Kushagra Garg already made a website for this game (github.com/USI-27/Liars-Poker). I gave him the rules and wrote none of its code. Use it only to understand the game. Do not copy code from it.
 
@@ -110,12 +110,17 @@ Note: I planned to write `rules.py` myself, but Claude Code wrote it and I studi
 **Step 4: page.** One plain HTML page that works on a phone. Show my cards, how many cards each player has, the last bid, whose turn it is, and all the cards at the reveal.
 
 **Step 5: tell report.**
-- A bid is a **bluff** if none of my own cards help the claim. Otherwise it is **honest**.
-- **Pause** is the time from when the bot stops speaking to when I start. Use LiveKit's `agent_state_changed` and `user_state_changed` events.
-- Report: number of bids, number of bluffs, bluffs caught, and the middle (median) pause for bluffs and for honest bids.
+- A bid is a **bluff** if I hold none of the cards I named, when I make the bid. Otherwise it is **honest**.
+  - High card, pair, three and four of a kind: the rank.
+  - Two pair and full house: holding either rank makes it honest.
+  - Straight: the top rank. Flush and straight flush: the exact top card.
+- **Caught** means the bid was a bluff, the bot called "liar", and the claim was false.
+- **Pause** is the time from when the bot stops speaking to when I start my first try at the bid. If the bot misheard me and I repeat the bid, keep the pause of the first try. Use LiveKit's `agent_state_changed` and `user_state_changed` events.
+- Count these bids, but leave their pause out: I asked a question first, I started before the bot had finished, or it is the first bid of a round.
+- Report: number of bids, number of bluffs, bluffs caught, the middle (median) pause before bluffs and before honest bids with the count, and my longest pause with the bid after it.
 - One game is short. In bot-against-bot tests, each side made only 3 or 4 bids per game. So keep adding up the bids across all games in the same session, in memory.
-- Until there are at least 3 bluffs and 3 honest bids, say "not enough bids to tell, play again". Never invent a pattern.
-- Say that this describes only this session and does not prove anything.
+- Until there are at least 3 bluffs and 3 honest bids that have a pause, say "Not enough bids to compare your pauses. Play again." Never invent a pattern.
+- Say "That is only this session. It does not show when you are lying." Never write "detects lies" or "your tell".
 - The bot speaks a two-line version. The page shows the full version, with a button that copies it as text.
 
 **Step 6: log.** Write one line per turn to a local file: what was heard, the bid that was understood, pause, the bot's reply time, and any error. No audio. I need this for an honest failure note.

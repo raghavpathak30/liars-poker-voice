@@ -3,12 +3,12 @@
 from dataclasses import dataclass
 from statistics import median
 
-from rules import Bid, Card, helps
+from rules import Bid, Card, describe
 
-MIN_BIDS = 3  # this many bluffs AND this many honest bids before we compare pauses
+MIN_BIDS = 3  # this many bluffs AND this many honest bids with a pause, before we show pauses
 
-NOT_ENOUGH = "Not enough bids to tell, play again."
-WARNING = "This describes only this session and does not prove anything."
+NOT_ENOUGH = "Not enough bids to compare your pauses. Play again."
+WARNING = "That is only this session. It does not show when you are lying."
 
 
 @dataclass(frozen=True)
@@ -17,8 +17,8 @@ class BidRecord:
 
     bid: Bid
     own_cards: list[Card]  # the human's cards when they made the bid
-    pause: float | None  # seconds from the bot going quiet to the human speaking, if measured
-    caught: bool  # the bot called liar on this bid and was right
+    pause: float | None  # seconds from the bot going quiet to the first try. None: not a fair pause
+    caught: bool  # the bot called liar on this bid, and the claim was false
     opening: bool = False  # first bid of a round: the human was also looking at new cards
 
 
@@ -27,18 +27,28 @@ class Report:
     bids: int
     bluffs: int
     caught: int
-    bluff_pause: float | None  # None means there are not enough bids to compare
+    bluff_count: int  # bluffs that have a pause
+    honest_count: int  # honest bids that have a pause
+    bluff_pause: float | None  # the median. None means there are not enough bids to compare
     honest_pause: float | None
+    longest: BidRecord | None  # the bid after the longest pause
+
+
+def named_card(card: Card, bid: Bid) -> bool:
+    """Did the bid name this card? For a straight or a flush, only the top card is named."""
+    if bid.hand in ("flush", "straight_flush"):
+        return card.rank == bid.rank and card.suit == bid.suit
+    return card.rank in (bid.rank, bid.second_rank)  # second_rank: two pair and full house only
 
 
 def is_bluff(record: BidRecord) -> bool:
-    """A bluff is a bid that none of the human's own cards help."""
-    return not any(helps(card, record.bid) for card in record.own_cards)
+    """A bluff is a bid where the human held none of the cards they named."""
+    return not any(named_card(card, record.bid) for card in record.own_cards)
 
 
-def fair_pauses(records: list[BidRecord]) -> list[float]:
-    """The pauses we may compare. An opening bid is left out, because its pause is not a tell."""
-    return [record.pause for record in records if record.pause is not None and not record.opening]
+def with_pause(records: list[BidRecord]) -> list[BidRecord]:
+    """The bids whose pauses we may compare. The pause of an opening bid is not fair."""
+    return [record for record in records if record.pause is not None and not record.opening]
 
 
 def make_report(records: list[BidRecord]) -> Report:
@@ -46,49 +56,56 @@ def make_report(records: list[BidRecord]) -> Report:
     honest = [record for record in records if not is_bluff(record)]
     caught = [record for record in bluffs if record.caught]
 
-    bluff_pauses = fair_pauses(bluffs)
-    honest_pauses = fair_pauses(honest)
-    bluff_pause = None
-    honest_pause = None
+    bluff_pauses = [record.pause for record in with_pause(bluffs)]
+    honest_pauses = [record.pause for record in with_pause(honest)]
+    bluff_pause = honest_pause = longest = None
     if len(bluff_pauses) >= MIN_BIDS and len(honest_pauses) >= MIN_BIDS:
         bluff_pause = median(bluff_pauses)
         honest_pause = median(honest_pauses)
+        longest = max(with_pause(records), key=lambda record: record.pause)
 
-    return Report(len(records), len(bluffs), len(caught), bluff_pause, honest_pause)
-
-
-def pause_sentence(report: Report) -> str:
-    if report.bluff_pause is None:
-        return NOT_ENOUGH
-    # Compare the rounded numbers, so the words always match the numbers we show.
-    bluff = round(report.bluff_pause, 1)
-    honest = round(report.honest_pause, 1)
-    if bluff > honest:
-        return "You paused longer before a bluff than before an honest bid."
-    if honest > bluff:
-        return "You paused longer before an honest bid than before a bluff."
-    return "You paused about the same before bluffs and honest bids."
+    return Report(
+        bids=len(records),
+        bluffs=len(bluffs),
+        caught=len(caught),
+        bluff_count=len(bluff_pauses),
+        honest_count=len(honest_pauses),
+        bluff_pause=bluff_pause,
+        honest_pause=honest_pause,
+        longest=longest,
+    )
 
 
 def spoken_report(report: Report) -> str:
     """The two lines that the bot says."""
-    return (
-        f"Bids: {report.bids}. Bluffs: {report.bluffs}. Bluffs caught: {report.caught}.\n"
-        f"{pause_sentence(report)} {WARNING}"
-    )
+    times = "time" if report.bluffs == 1 else "times"
+    pauses = NOT_ENOUGH
+    if report.bluff_pause is not None:
+        pauses = (
+            f"Your middle pause was {report.bluff_pause:.1f} seconds before bluffs "
+            f"and {report.honest_pause:.1f} before honest bids."
+        )
+    return f"You bluffed {report.bluffs} {times} and I caught {report.caught}. {pauses}\n{WARNING}"
 
 
 def full_report(report: Report) -> str:
-    """The full version for the page."""
+    """The full version for the screen."""
     lines = [
         "Tell report",
         f"Bids: {report.bids}",
         f"Bluffs: {report.bluffs}",
         f"Bluffs caught: {report.caught}",
     ]
-    if report.bluff_pause is not None:
-        lines.append(f"Middle pause before a bluff: {report.bluff_pause:.1f} seconds")
-        lines.append(f"Middle pause before an honest bid: {report.honest_pause:.1f} seconds")
-    lines.append(pause_sentence(report))
+    if report.bluff_pause is None:
+        lines.append(NOT_ENOUGH)
+    else:
+        bid = describe(report.longest.bid)
+        kind = "a bluff" if is_bluff(report.longest) else "honest"
+        lines += [
+            f"Middle pause before bluffs: {report.bluff_pause:.1f} seconds ({report.bluff_count} bids)",
+            f"Middle pause before honest bids: {report.honest_pause:.1f} seconds"
+            f" ({report.honest_count} bids)",
+            f"Longest pause: {report.longest.pause:.1f} seconds, then {bid} ({kind})",
+        ]
     lines.append(WARNING)
     return "\n".join(lines)

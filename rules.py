@@ -123,7 +123,7 @@ def is_true(bid: Bid, pool: list[Card]) -> bool:
 def helps(card: Card, bid: Bid) -> bool:
     """Is this card part of the claimed hand?
 
-    The bot uses it to read a bid, and the tell report uses it to spot a bluff.
+    The bot uses it to read a bid. The tell report has its own, stricter rule for a bluff.
     """
     if bid.hand == "straight":
         return card.rank in straight_ranks(bid.rank)

@@ -36,7 +36,7 @@ from livekit.plugins import sarvam
 from bot import choose_move
 from game import Game, RoundResult
 from play import show
-from report import BidRecord
+from report import WARNING, BidRecord, full_report, make_report, spoken_report
 from rules import HANDS, SUITS, Bid, describe
 from turn_log import TurnLog
 
@@ -102,6 +102,7 @@ COMMON_LINES = [
     "That bid is not higher than the last one.",
     "There is no bid to call yet.",
     "The game is over.",
+    WARNING,
 ] + [f"Round {number}." for number in range(1, 6)]  # a game has at most 5 rounds
 
 # The words a player may use. A bid is refused if its rank or suit was never said.
@@ -550,7 +551,7 @@ class VoiceGame:
         game.make_bid("bot", bid)
         return bot_bid_line(bid)
 
-    def human_bid(self, bid: Bid) -> str:
+    def human_bid(self, bid: Bid, pause: float | None = None) -> str:
         own_cards = self.game.hands["human"]
         opening = not self.game.bids
         rounds_result = self.last_result
@@ -559,12 +560,17 @@ class VoiceGame:
 
         bot_called = self.last_result is not rounds_result
         caught = bot_called and self.last_result.loser == "human"
-        # The pause is measured in Step 5.
-        self.records.append(BidRecord(bid, own_cards, None, caught, opening))
-        return text
+        self.records.append(BidRecord(bid, own_cards, pause, caught, opening))
+        return self.add_report(text)
 
     def human_calls_liar(self) -> str:
-        return "You call liar.\n" + self.call_liar("human")
+        return self.add_report("You call liar.\n" + self.call_liar("human"))
+
+    def add_report(self, text: str) -> str:
+        """At the end of a game, the bot also says the tell report."""
+        if not self.game.winner:
+            return text
+        return f"{text}\n{spoken_report(make_report(self.records))}"
 
     def call_liar(self, player: str) -> str:
         """Reveal the round. The next round is already dealt, so use only the result's cards."""
@@ -591,6 +597,8 @@ class LiarsPokerAgent(Agent):
         self.heard = ""  # the player's words that are not answered yet, with "ace" for "S"
         self.really_heard = ""  # the same words, unchanged, for the screen and the log
         self.asked_rank = False  # True if the bot's last words were "Which rank?"
+        self.first_try = True  # False after the player's first words for this move
+        self.pause: float | None = None  # before the first try. None: do not use it in the report
         self.stopping = False  # True after error 402
         self.waiting: asyncio.Task | None = None  # runs while an unfinished bid gets more time
 
@@ -634,6 +642,9 @@ class LiarsPokerAgent(Agent):
         self.remember(new_message.text_content or "")
         self.understood = None
         self.log.words(new_message.metrics.get("stopped_speaking_at", time.time()))
+        if self.first_try:  # if the bid was misheard, its next tries keep this pause
+            self.pause = self.log.turn["pause"]
+            self.first_try = False
         if is_clear_liar(self.heard):
             self.play(self.say_liar)
         elif asks_for_my_cards(self.heard):
@@ -704,6 +715,8 @@ class LiarsPokerAgent(Agent):
             self.say_status()
 
     def say_status(self) -> None:
+        if "?" in self.really_heard:
+            self.pause = None  # the player asked something before the bid
         self.speak(self.voice.status())
         self.forget_words()
 
@@ -730,6 +743,8 @@ class LiarsPokerAgent(Agent):
         new_errors.clear()
         print(f"Heard:      {self.really_heard or '-'}")
         print(f"Bot says:   {line}")
+        if game.winner:
+            print(f"\n{full_report(make_report(self.voice.records))}\n")
         print(f"Last bid:   {describe(game.bids[-1]) if game.bids else '-'}")
         print(f"Your cards: {show(game.hands['human'])}", flush=True)
 
@@ -784,26 +799,33 @@ class LiarsPokerAgent(Agent):
 
     def bid(self, bid: Bid) -> str:
         self.understood = describe(bid)
-        return self.voice.human_bid(bid)
+        text = self.voice.human_bid(bid, self.pause)
+        self.first_try = True
+        return text
 
     def say_last_bid(self) -> str:
         self.understood = "last bid"
+        self.pause = None  # a question before the bid
         return self.voice.repeat_last_bid()
 
     def say_my_cards(self) -> str:
         self.understood = "my cards"
+        self.pause = None  # a question before the bid
         return MY_CARDS
 
     def say_liar(self) -> str:
         if not said_one_of(LIAR_SAID, self.heard):
             raise ValueError(self.voice.status())
         self.understood = "liar"
-        return self.voice.human_calls_liar()
+        text = self.voice.human_calls_liar()
+        self.first_try = True
+        return text
 
     def start_new_game(self) -> str:
         if not said_one_of(NEW_GAME_SAID, self.heard):
             raise ValueError(self.voice.status())
         self.understood = "new game"
+        self.first_try = True
         return self.voice.new_game()
 
 

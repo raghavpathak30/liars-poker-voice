@@ -37,11 +37,15 @@ class TurnLog:
             self.bot_stopped = event.created_at
 
     def player_state(self, event) -> None:
-        """For LiveKit's user_state_changed. There is no pause if the player talks over the bot."""
+        """For LiveKit's user_state_changed.
+
+        There is no pause if the player started before the bot had finished, or had even begun.
+        """
         if event.new_state == "speaking" and (self.turn is None or self.answered_at):
             started = event.speech_timestamp or event.created_at
-            can_measure = self.bot_stopped and not self.bot_speaking
-            self.pause = max(0.0, started - self.bot_stopped) if can_measure else None
+            bot_was_quiet = self.bot_stopped and not self.bot_speaking and not self.answered_at
+            can_measure = bot_was_quiet and started >= self.bot_stopped
+            self.pause = started - self.bot_stopped if can_measure else None
 
     def words(self, stopped_at: float) -> None:
         """The player stopped talking. More words in the same turn only move the last word."""

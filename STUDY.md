@@ -102,30 +102,35 @@ Also know these two:
 
 ## report.py
 
-**What it does:** It takes a list of the human's bids and makes the tell report:
-how many bids, how many bluffs, how many bluffs were caught, and the middle pause
-for bluffs and for honest bids. It makes a two-line version to speak and a full
-version for the page. `agent.py` fills that list during a voice game, but it does
-not measure pauses yet. The tests use made-up pause times.
+**What it does:** It takes a list of the human's bids and makes the tell report: how
+many bids, how many bluffs, how many bluffs were caught, the middle pause before
+bluffs and before honest bids, and the longest pause. It makes two lines for the bot
+to say and a full version for the screen. It uses no LLM. `agent.py` fills the list
+and `turn_log.py` measures the pauses.
 
 **Lines you will most likely be asked about**
 
-1. Line 36: `return not any(helps(card, record.bid) for card in record.own_cards)`
-   This is the meaning of a bluff: none of my own cards help the claim. So a bluff
-   can still be true by luck, because the other player may hold the cards.
-2. Line 53: `if len(bluff_pauses) >= MIN_BIDS and len(honest_pauses) >= MIN_BIDS:`
-   With fewer than 3 of each, the pauses stay `None` and the report says "not
-   enough bids". This is how the report never invents a pattern. The first bid of a
-   round is counted as a bid, but line 41 leaves its pause out, because the human was
-   also looking at new cards.
-3. Line 54: `bluff_pause = median(bluff_pauses)`
+1. Line 46: `return not any(named_card(card, record.bid) for card in record.own_cards)`
+   This is the meaning of a bluff: I hold none of the cards I named. So a bluff can
+   still be true by luck, because the other player may hold the cards.
+2. Line 40: `return card.rank == bid.rank and card.suit == bid.suit`
+   A flush names one exact card. With only other hearts, "ace high, hearts flush" is
+   a bluff.
+3. Line 51: `return [record for record in records if record.pause is not None and not record.opening]`
+   All bids are counted, but only fair pauses are compared. `None` means that I asked
+   a question first or started before the bot had finished. An opening bid is left
+   out because I was also looking at new cards.
+4. Line 62: `if len(bluff_pauses) >= MIN_BIDS and len(honest_pauses) >= MIN_BIDS:`
+   With fewer than 3 of each, the pauses stay `None` and the report says "Not enough
+   bids". This is how the report never invents a pattern.
+5. Line 63: `bluff_pause = median(bluff_pauses)`
    The median is the middle value. One very long pause, for example when someone
    answers the door, moves an average a lot but hardly moves the median.
 
 **Practice changes**
 
-1. Call a bid a bluff when fewer than two of my own cards help it.
-2. Also report how many honest bids the bot called "liar" on and was right about.
+1. Make two pair a bluff unless I hold both ranks.
+2. Also report how many honest bids the bot called "liar" on.
 
 ---
 

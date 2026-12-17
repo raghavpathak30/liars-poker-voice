@@ -108,6 +108,24 @@ def test_no_pause_when_the_player_talks_over_the_bot(log):
     assert lines(log)[0]["pause"] is None
 
 
+def test_no_pause_when_the_player_started_just_before_the_bot_stopped(log):
+    """LiveKit tells us about the start late, so the bot may have stopped by then."""
+    bot(log, "initializing", "speaking", 98.0)
+    bot(log, "speaking", "listening", 100.0)
+    log.player_state(SimpleNamespace(new_state="speaking", created_at=100.1, speech_timestamp=99.9))
+    words(log, 101.0, 101.2)
+    assert log.turn["pause"] is None
+
+
+def test_no_pause_when_the_player_starts_before_the_answer_can_be_heard(log):
+    bot(log, "speaking", "listening", 100.0)
+    words(log, 103.0, 103.2)
+    log.answered("pair of nines", "pair of nines")  # the bot's answer is still on its way
+    player_starts(log, 103.4)
+    words(log, 104.0, 104.2)
+    assert log.turn["pause"] is None
+
+
 def test_first_line_of_the_game_is_not_a_turn(log):
     bot(log, "initializing", "speaking", 100.0)
     bot(log, "speaking", "listening", 104.0)

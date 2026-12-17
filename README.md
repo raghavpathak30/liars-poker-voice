@@ -1,8 +1,8 @@
 # Liar's Poker voice opponent
 
 One human plays Liar's Poker against one bot by talking, in Hindi, English or a mix.
-Voice works in the LiveKit console. There is no web page yet, and the tell report is
-not shown in a game yet. You can also play in the terminal by typing.
+Voice works in the LiveKit console. There is no web page yet. You can also play in the
+terminal by typing, but without the tell report.
 
 ## Run
 
@@ -24,6 +24,9 @@ The silence wait and the total are estimates, because Sarvam reports the end of 
 The screen shows only errors, what was heard, what the bot says, the last bid and your
 cards. LiveKit and Sarvam write everything else to `debug.log`, which starts empty in each
 run. It has the words you said, so do not share it without a look.
+
+After each voice game, the bot says a short tell report and the screen shows the full one:
+your bids, bluffs and pauses in all games since the program started. It is only in memory.
 
 ## Credit
 

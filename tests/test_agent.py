@@ -1071,6 +1071,184 @@ def test_log_never_has_my_cards_or_the_bots_cards(liars_agent, seed):
         assert set(line) == {"time", "heard", "understood", "pause", "silence_wait", "llm", "voice", "total", "error"}
 
 
+# --- the pause before a bid, for the tell report ---
+
+
+@pytest.fixture
+def table(waiting, monkeypatch):
+    """A player who talks after a given pause. `records` is what the report will get."""
+    waiting.clock = 1000.0
+    waiting.voice.game.bids = [Bid("high_card", 2)]  # not an opening bid
+
+    def state(old, new):
+        return SimpleNamespace(old_state=old, new_state=new, created_at=waiting.clock, speech_timestamp=None)
+
+    def bot_speaks(seconds=2.0):
+        waiting.log.bot_state(state("listening", "speaking"))
+        waiting.clock += seconds
+        waiting.log.bot_state(state("speaking", "listening"))
+
+    async def says(words, pause):
+        waiting.clock += pause
+        waiting.log.player_state(state("listening", "speaking"))
+        waiting.clock += 1.0
+        to_model = await waiting.turn(words)
+        if to_model:
+            async for _ in waiting.llm_node(ChatContext(), [], None):
+                pass
+        await asyncio.sleep(0.2)  # more than EXTRA_WAIT
+        bot_speaks()
+
+    async def no_tool(*_):
+        yield model_chunk("ok")
+
+    monkeypatch.setattr(agent.Agent.default, "llm_node", no_tool)
+    waiting.says, waiting.bot_speaks, waiting.state = says, bot_speaks, state
+    bot_speaks()
+    return waiting
+
+
+def pauses(table):
+    return [round(record.pause, 1) if record.pause is not None else None for record in table.voice.records]
+
+
+def test_pause_is_from_the_bots_last_sound_to_my_first_word(table, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", 9), Bid("pair", K))
+
+    async def talk():
+        await table.says("pair of fours", 1.5)
+        await table.says("pair of queens", 2.5)
+
+    asyncio.run(talk())
+    assert pauses(table) == [1.5, 2.5]
+
+
+@pytest.mark.parametrize("misheard", [
+    "Ever.",  # the bot says its status line
+    "S of spades",
+    "pair of kings and nines",  # "Please say the whole bid again."
+    "pair of",  # "Which rank?"
+])
+def test_misheard_bid_said_twice_keeps_the_first_pause(table, monkeypatch, misheard):
+    bot_will(monkeypatch, Bid("pair", K), Bid("three_of_a_kind", 2))
+
+    async def talk():
+        await table.says(misheard, 3.0)
+        await table.says("pair of nines", 0.4)
+        await table.says("two pair, nines and fours", 1.0)  # the next bid has its own pause
+
+    asyncio.run(talk())
+    assert pauses(table) == [3.0, 1.0]
+
+
+@pytest.mark.parametrize("question", ["What are my cards?", "मेरे पत्ते", "Who started this round?"])
+def test_question_before_a_bid_leaves_its_pause_out(table, monkeypatch, question):
+    bot_will(monkeypatch, Bid("pair", K), Bid("three_of_a_kind", 2))
+
+    async def talk():
+        await table.says(question, 3.0)
+        await table.says("pair of nines", 2.0)
+        await table.says("two pair, nines and fours", 1.0)
+
+    asyncio.run(talk())
+    assert pauses(table) == [None, 1.0]
+
+
+def test_question_about_the_last_bid_leaves_the_pause_out(table, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", K))
+
+    async def talk():
+        await table.turn("What was the last bid?")
+        await table.repeat_last_bid(None)  # the model reads this question
+        table.bot_speaks()
+        await table.says("pair of nines", 2.0)
+
+    asyncio.run(talk())
+    assert pauses(table) == [None]
+
+
+def test_start_before_the_bot_had_finished_leaves_the_pause_out(table, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", K))
+
+    async def talk():
+        table.log.bot_state(table.state("listening", "speaking"))
+        table.log.player_state(table.state("listening", "speaking"))
+        table.clock += 1
+        table.log.bot_state(table.state("speaking", "listening"))
+        await table.turn("pair of")  # the first try
+        await asyncio.sleep(0.2)
+        table.bot_speaks()
+        await table.says("nines", 2.0)
+
+    asyncio.run(talk())
+    assert pauses(table) == [None]
+
+
+def test_liar_and_new_game_also_end_the_first_try(table, monkeypatch):
+    bot_will(monkeypatch, *[Bid("pair", K)] * 3)
+
+    async def talk():
+        await table.says("Ever.", 9.0)
+        await table.says("liar", 1.0)
+        table.voice.game.turn, table.voice.game.bids = "human", [Bid("high_card", 2)]
+        await table.says("pair of nines", 2.0)
+
+    asyncio.run(talk())
+    assert pauses(table) == [2.0]
+
+
+# --- the tell report at the end of a game ---
+
+
+def finish_game(liars_agent, monkeypatch):
+    """The human has 5 cards and makes a bluff that the bot calls."""
+    liars_agent.voice.game.card_counts["human"] = 5
+    liars_agent.voice.game.bids = [Bid("pair", 9)]
+    bot_will(monkeypatch, None)
+    hear(liars_agent, "four of a kind, aces")
+
+
+def test_bot_says_the_report_after_the_last_round_only(liars_agent, monkeypatch):
+    bot_will(monkeypatch, None, Bid("pair", 2))
+    hear(liars_agent, "pair of aces")
+    assert "bluffed" not in liars_agent.said[0]
+    liars_agent.voice.game.hands = {"human": HUMAN_CARDS, "bot": BOT_CARDS}
+    liars_agent.voice.game.turn = "human"
+    finish_game(liars_agent, monkeypatch)
+    assert liars_agent.said[1].endswith(
+        "I win the game. Say new game. You bluffed 2 times and I caught 2. "
+        "Not enough bids to compare your pauses. Play again. "
+        "That is only this session. It does not show when you are lying."
+    )
+
+
+def test_bot_also_says_the_report_when_i_win(liars_agent):
+    liars_agent.voice.game.card_counts["bot"] = 5
+    liars_agent.voice.game.bids = [Bid("four_of_a_kind", A)]
+    hear(liars_agent, "liar")
+    assert "You win the game. Say new game. You bluffed 0 times" in liars_agent.said[0]
+
+
+def test_full_report_is_on_the_screen_and_my_cards_stay_at_the_bottom(liars_agent, monkeypatch, capsys):
+    finish_game(liars_agent, monkeypatch)
+    screen = last_screen(capsys)
+    start = screen.index("Tell report")
+    assert screen[start + 1:start + 4] == ["Bids: 1", "Bluffs: 1", "Bluffs caught: 1"]
+    assert screen[-1].startswith("Your cards:")
+
+
+def test_report_adds_up_all_games(liars_agent, monkeypatch):
+    finish_game(liars_agent, monkeypatch)
+    bot_will(monkeypatch, *[Bid("pair", 2)] * 2)
+    liars_agent.heard = "new game"
+    asyncio.run(liars_agent.new_game(None))
+    assert liars_agent.voice.game.winner is None
+    liars_agent.voice.game.hands = {"human": HUMAN_CARDS, "bot": BOT_CARDS}
+    liars_agent.voice.game.turn = "human"
+    finish_game(liars_agent, monkeypatch)
+    assert "You bluffed 2 times and I caught 2." in liars_agent.said[-1]
+
+
 # --- the screen ---
 
 
