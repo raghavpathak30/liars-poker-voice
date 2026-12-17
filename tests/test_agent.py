@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import random
 import re
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from agent import (
     read_words,
 )
 from bot import all_bids
+from rich.console import ColorSystem
 from livekit.agents import APIError, APIStatusError, StopResponse
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.rtc import AudioFrame
@@ -379,6 +381,7 @@ def liars_agent(monkeypatch, tmp_path):
     monkeypatch.setattr(LiarsPokerAgent, "session", SimpleNamespace(say=say))
     liar = LiarsPokerAgent(Speaker(tts=None, folder=None), TurnLog(tmp_path / "log" / "turns.jsonl"))
     liar.voice = voice_game()
+    agent.new_errors.clear()
     liar.said = said
     liar.can_interrupt = can_interrupt
     return liar
@@ -1037,6 +1040,71 @@ def test_log_never_has_my_cards_or_the_bots_cards(liars_agent, seed):
     for line in lines:
         assert cards_named_in(json.dumps(line, ensure_ascii=False)) == set()
         assert set(line) == {"time", "heard", "understood", "pause", "silence_wait", "llm", "voice", "total", "error"}
+
+
+# --- the screen ---
+
+
+def last_screen(capsys):
+    """What is left on the screen after the last time it was cleared."""
+    return capsys.readouterr().out.split(agent.CLEAR_SCREEN)[-1].splitlines()
+
+
+def test_screen_has_only_the_last_turn_and_my_cards_at_the_bottom(liars_agent, monkeypatch, capsys):
+    bot_will(monkeypatch, Bid("pair", J), Bid("pair", K))
+    hear(liars_agent, "pair of nines")
+    hear(liars_agent, "pair of queens")
+    assert last_screen(capsys) == [
+        "Heard:      pair of queens",
+        "Bot says:   You bid pair of queens. I bid pair of kings.",
+        "Last bid:   pair of kings",
+        "Your cards: king of spades, nine of hearts, four of diamonds",
+    ]
+
+
+def test_error_is_shown_at_once_and_on_the_next_screen_only(liars_agent, capsys):
+    liars_agent.on_error(service_error(500))
+    assert "500" in last_screen(capsys)[0]
+    liars_agent.speak("Your bid.")
+    screen = last_screen(capsys)
+    assert screen[0].startswith("Error:") and "500" in screen[0]
+    assert screen[-1].startswith("Your cards:")
+    liars_agent.speak("Your bid.")
+    assert "Error" not in " ".join(last_screen(capsys))
+
+
+@pytest.fixture
+def debug_log(tmp_path):
+    """The real LiveKit console, with its output sent to a file."""
+    root, console = logging.getLogger(), agent.AgentsConsole.get_instance().console
+    old_handlers, old_file = root.handlers[:], console.file
+    console._color_system = ColorSystem.TRUECOLOR  # as in a real terminal
+    agent.new_errors.clear()
+    agent.move_logs_to(tmp_path / "debug.log")
+    root.addHandler(agent.AgentsConsole.get_instance()._log_handler)  # LiveKit does this when it starts
+    yield tmp_path / "debug.log"
+    root.handlers, console.file = old_handlers, old_file
+    agent.new_errors.clear()
+
+
+def test_livekit_logs_go_to_the_file_and_not_to_the_screen(debug_log, capsys):
+    logging.getLogger("livekit.agents").warning("a warning from LiveKit")
+    agent.AgentsConsole.get_instance().print("Starting console mode")
+    out, err = capsys.readouterr()
+    assert out == err == ""
+    assert "a warning from LiveKit" in debug_log.read_text()
+    assert "\033" not in debug_log.read_text()  # no colour codes, so the file is easy to read
+    assert "Starting console mode" in debug_log.read_text()
+
+
+def test_logged_error_is_one_line_on_the_screen_and_whole_in_the_file(debug_log, capsys):
+    try:
+        raise RuntimeError("a long story")
+    except RuntimeError:
+        logging.getLogger("livekit.agents").exception("failed to say text")
+        logging.getLogger("livekit.agents").exception("failed to say text")  # LiveKit often does this
+    assert capsys.readouterr().out == "Error: failed to say text (RuntimeError)\n"
+    assert "a long story" in debug_log.read_text()
 
 
 # --- when the Sarvam credits are finished ---

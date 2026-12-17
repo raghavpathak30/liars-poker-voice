@@ -9,6 +9,7 @@ import asyncio
 import atexit
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -28,6 +29,7 @@ from livekit.agents import (
     cli,
     function_tool,
 )
+from livekit.agents.cli._legacy import AgentsConsole  # the class that cli.run_app uses
 from livekit.agents.llm import ChatContext, ToolResult
 from livekit.plugins import sarvam
 
@@ -66,6 +68,9 @@ TTS_SETTINGS = {
 }
 AUDIO_FOLDER = Path(__file__).parent / "audio_cache"  # spoken lines are saved here and used again
 LOG_FILE = Path(__file__).parent / "turns.jsonl"  # one line per turn, with no card values
+
+DEBUG_LOG = Path(__file__).parent / "debug.log"  # everything LiveKit and Sarvam write, new each run
+CLEAR_SCREEN = "\033[2J\033[H"  # clear the screen and go to the top
 
 NO_CREDITS = "Sarvam credits are finished"
 
@@ -374,6 +379,33 @@ def stop_program() -> None:
     os.kill(os.getpid(), signal.SIGINT)  # the same as Ctrl+C, so the console closes cleanly
 
 
+new_errors: list[str] = []  # errors since the last screen. The next screen shows them once more
+
+
+def show_error(text: str) -> None:
+    line = f"Error: {text}"
+    if line not in new_errors:  # LiveKit often logs the same error twice
+        new_errors.append(line)
+        print(line, flush=True)
+
+
+class ErrorsOnScreen(logging.Handler):
+    """Shows each logged error as one short line. The whole text is in debug.log."""
+
+    def emit(self, record) -> None:
+        kind = f" ({record.exc_info[0].__name__})" if record.exc_info and record.exc_info[0] else ""
+        show_error(record.getMessage() + kind)
+
+
+def move_logs_to(path: Path) -> None:
+    """Send LiveKit's whole console, with its logs and sound meter, to a file. print() stays."""
+    console = AgentsConsole.get_instance().console
+    console.file = path.open("w", encoding="utf-8")
+    console._color_system = None  # no colour codes in the file
+    console.is_interactive = False  # no sound meter between the logs
+    logging.getLogger().addHandler(ErrorsOnScreen(logging.ERROR))
+
+
 def make_tts() -> sarvam.TTS:
     return sarvam.TTS(**TTS_SETTINGS)
 
@@ -566,7 +598,9 @@ class LiarsPokerAgent(Agent):
         """Log only the kind of error, because the full text could hold anything."""
         error = getattr(event.error, "error", event.error)
         status = getattr(error, "status_code", "")
-        self.log.error(f"{type(event.source).__name__} {type(error).__name__} {status}".strip())
+        name = f"{type(event.source).__name__} {type(error).__name__} {status}".strip()
+        self.log.error(name)
+        show_error(name)
         if is_out_of_credits(error) and not self.stopping:
             self.stopping = True
             atexit.register(print, f"\n{NO_CREDITS}")  # last, below LiveKit's own error text
@@ -678,13 +712,14 @@ class LiarsPokerAgent(Agent):
     def print_screen(self, line: str) -> None:
         """Only for the human, on their own screen. Nothing here goes to the model."""
         game = self.voice.game
-        print(f"\nHeard:      {self.really_heard or '-'}")
+        print(CLEAR_SCREEN, end="")
+        for error in new_errors:
+            print(error)
+        new_errors.clear()
+        print(f"Heard:      {self.really_heard or '-'}")
         print(f"Bot says:   {line}")
-        if self.voice.last_result and not game.bids[1:]:
-            hands = self.voice.last_result.hands
-            print(f"Last round: you had {show(hands['human'])} | bot had {show(hands['bot'])}")
-        print(f"Your cards: {show(game.hands['human'])} | the bot has {len(game.hands['bot'])} cards")
-        print(f"Last bid:   {describe(game.bids[-1]) if game.bids else '-'}", flush=True)
+        print(f"Last bid:   {describe(game.bids[-1]) if game.bids else '-'}")
+        print(f"Your cards: {show(game.hands['human'])}", flush=True)
 
     def play(self, move) -> ToolResult | None:
         """Make one move and speak the line. The tool result has no cards of the player."""
@@ -798,4 +833,10 @@ async def entrypoint(ctx: JobContext) -> None:
 
 
 if __name__ == "__main__":
-    cli.run_app(server)
+    move_logs_to(DEBUG_LOG)
+    try:
+        cli.run_app(server)
+    except SystemExit as stop:
+        if stop.code == 1:  # for example, there is no microphone
+            print("The program stopped with an error. The reason is at the end of debug.log.")
+        raise
