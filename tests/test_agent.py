@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import agent
+import make_audio
 from agent import (
     SAY_AGAIN,
     LiarsPokerAgent,
@@ -19,8 +20,10 @@ from agent import (
     read_bid,
     read_words,
 )
-from livekit.agents import StopResponse
+from bot import all_bids
+from livekit.agents import APIError, StopResponse
 from livekit.agents.llm import ChatContext, ChatMessage
+from livekit.rtc import AudioFrame
 from play import show
 from rules import HANDS, SUITS, Bid, Card, describe, is_valid, make_deck
 
@@ -242,7 +245,7 @@ def test_spoken_bid_is_the_bid_in_the_game(monkeypatch):
     bot_will(monkeypatch, Bid("pair", K))
     voice = voice_game()
     text = voice.human_bid(Bid("pair", 9))
-    assert text == "You bid pair of nines. I bid pair of kings."
+    assert text == "You bid pair of nines.\nI bid pair of kings."
     assert voice.game.bids == [Bid("pair", 9), Bid("pair", K)]
 
 
@@ -367,7 +370,7 @@ def liars_agent(monkeypatch):
         said.append(line)
 
     monkeypatch.setattr(LiarsPokerAgent, "session", SimpleNamespace(say=say))
-    liar = LiarsPokerAgent(Speaker(tts=None))
+    liar = LiarsPokerAgent(Speaker(tts=None, folder=None))
     liar.voice = voice_game()
     liar.said = said
     return liar
@@ -757,25 +760,46 @@ class FakeStream:
     async def __aiter__(self):
         for part in (1, 2, 3):
             self.log.append(f"made {part}")
-            yield SimpleNamespace(frame=f"{self.text} {part}")
+            yield SimpleNamespace(frame=sound(f"{self.text} {part}"))
 
 
-def test_whole_line_is_made_before_it_plays_and_is_made_only_once():
+def sound(text):
+    """A frame whose samples are the text, so a test can see which line it belongs to."""
+    data = text.encode().ljust(480, b" ")
+    return AudioFrame(data, sample_rate=24000, num_channels=1, samples_per_channel=len(data) // 2)
+
+
+def texts(frames):
+    return [bytes(frame.data).decode().strip() for frame in frames]
+
+
+def fake_tts(log, stream=FakeStream):
+    return SimpleNamespace(stream=lambda: stream(log))
+
+
+def play_lines(speaker, *lines):
+    async def play():
+        return [frame async for frame in speaker.frames([(line, True) for line in lines])]
+
+    return asyncio.run(play())
+
+
+def test_whole_line_is_made_before_it_plays_and_is_made_only_once(tmp_path):
     log = []
-    speaker = Speaker(SimpleNamespace(stream=lambda: FakeStream(log)))
+    speaker = Speaker(fake_tts(log), tmp_path)
 
     async def play():
-        async for frame in speaker.frames("Hello."):
-            log.append(f"played {frame}")
+        async for _ in speaker.frames([("Hello.", True)]):
+            log.append("played")
 
     asyncio.run(play())
-    assert log == ["made 1", "made 2", "made 3", "played Hello. 1", "played Hello. 2", "played Hello. 3"]
+    assert log[:3] == ["made 1", "made 2", "made 3"] and "played" in log[3:]
     log.clear()
     asyncio.run(play())
-    assert log == ["played Hello. 1", "played Hello. 2", "played Hello. 3"]
+    assert set(log) == {"played"}
 
 
-def test_every_line_is_started_at_once_and_played_in_order():
+def test_every_line_is_started_at_once_and_played_in_order(tmp_path):
     """The second line is made while the first one plays, so nobody waits for it."""
     log = []
 
@@ -783,22 +807,152 @@ def test_every_line_is_started_at_once_and_played_in_order():
         async def __aiter__(self):
             log.append(f"started {self.text}")
             await asyncio.sleep(0.02 if self.text == "One." else 0)
-            yield SimpleNamespace(frame=self.text)
+            yield SimpleNamespace(frame=sound(self.text))
 
-    async def play():
-        speaker = Speaker(SimpleNamespace(stream=lambda: SlowStream(log)))
-        return [frame async for frame in speaker.frames("One.\nTwo.")]
-
-    assert asyncio.run(play()) == ["One.", "Two."]
+    frames = play_lines(Speaker(fake_tts(log, SlowStream), tmp_path), "One.", "Two.")
+    assert texts(frames) == ["One.", "Two."]
     assert log == ["started One.", "started Two."]
 
 
-def test_bid_result_and_new_round_are_three_lines(monkeypatch):
+# --- saved audio ---
+
+
+def test_saved_line_is_used_again_after_a_restart(tmp_path):
+    first = play_lines(Speaker(fake_tts(log := []), tmp_path), "I bid pair of kings.")
+    assert log == ["made 1", "made 2", "made 3"]
+    log.clear()
+    again = play_lines(Speaker(fake_tts(log), tmp_path), "I bid pair of kings.")
+    assert log == []  # nothing was made, so nothing was paid
+    assert b"".join(bytes(f.data) for f in again) == b"".join(bytes(f.data) for f in first)
+    assert {f.sample_rate for f in again} == {24000}
+
+
+@pytest.mark.parametrize("setting, value", [
+    ("speaker", "other_voice"), ("model", "other_model"), ("speech_sample_rate", 16000),
+    ("output_audio_codec", "wav"), ("target_language_code", "hi-IN"),
+])
+def test_other_voice_model_or_setting_does_not_use_the_old_audio(tmp_path, monkeypatch, setting, value):
+    play_lines(Speaker(fake_tts(log := []), tmp_path), "Your bid.")
+    log.clear()
+    monkeypatch.setitem(agent.TTS_SETTINGS, setting, value)
+    play_lines(Speaker(fake_tts(log), tmp_path), "Your bid.")
+    assert log != []
+
+
+def test_line_that_failed_half_way_is_not_saved(tmp_path):
+    class BrokenStream(FakeStream):
+        async def __aiter__(self):
+            yield SimpleNamespace(frame=sound("half"))
+            raise APIError("broken")
+
+    with pytest.raises(APIError):
+        play_lines(Speaker(fake_tts([], BrokenStream), tmp_path), "Your bid.")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_unreadable_file_is_made_again(tmp_path):
+    speaker = Speaker(fake_tts(log := []), tmp_path)
+    speaker.file_for("Your bid.").write_bytes(b"not audio")
+    play_lines(speaker, "Your bid.")
+    assert log == ["made 1", "made 2", "made 3"]
+
+
+def test_line_with_no_sound_is_not_saved(tmp_path):
+    class EmptyStream(FakeStream):
+        async def __aiter__(self):
+            return
+            yield
+
+    play_lines(Speaker(fake_tts([], EmptyStream), tmp_path), "Your bid.")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_lines_with_my_cards_are_never_saved(liars_agent, tmp_path, monkeypatch, seed):
+    """Play a whole game with the real Speaker, and look at every line that is saved."""
+    random.seed(seed)
+    speaker = liars_agent.speaker = Speaker(fake_tts([]), tmp_path)
+    saved, real_save = [], speaker.save
+    monkeypatch.setattr(speaker, "save", lambda line, frames: (saved.append(line), real_save(line, frames)))
+    sounds = []
+
+    def say(line, *, audio, add_to_chat_ctx):
+        async def listen():
+            return [frame async for frame in audio]
+
+        sounds.append(asyncio.run(listen()))
+
+    monkeypatch.setattr(liars_agent.session, "say", say)
+    voice = liars_agent.voice = VoiceGame()
+    spoken_cards = []
+    real_for_player = voice.for_player
+    monkeypatch.setattr(voice, "for_player", lambda line: (spoken_cards.append(show(voice.game.hands["human"])), real_for_player(line))[1])
+    liars_agent.speak(voice.start_text())
+    while voice.game.winner is None:
+        liars_agent.heard = "liar"
+        if voice.game.bids:
+            liars_agent.play(voice.human_calls_liar)
+        else:
+            liars_agent.play(lambda: voice.human_bid(Bid("four_of_a_kind", A)))
+    assert spoken_cards and sounds
+    assert saved and len(list(tmp_path.iterdir())) == len(set(saved))
+    for line in saved:
+        assert "Your cards" not in line
+        assert not any(cards in line for cards in spoken_cards)
+
+
+def test_bot_bid_is_always_a_line_of_its_own(monkeypatch):
+    """So the saved audio of "I bid pair of jacks." fits everywhere."""
+    bot_will(monkeypatch, *[Bid("pair", J)] * 2, None, *[Bid("pair", J)] * 2)
+    voice = voice_game(starter="bot")
+    texts = [voice.start_text()]
+    voice = voice_game(starter="human")
+    texts += [voice.human_bid(Bid("pair", 9)), voice.human_bid(Bid("pair", K))]
+    for text in texts:
+        assert "I bid pair of jacks." in text.split("\n")
+
+
+# --- the script that makes the audio of every bot bid ---
+
+
+def test_script_has_one_line_for_every_bot_bid():
+    lines = make_audio.bid_lines()
+    assert len(lines) == len(set(lines)) == len(all_bids()) == len(list(every_bid()))
+    assert "I bid pair of kings." in lines
+
+
+def test_script_only_counts_until_it_is_told_to_make(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(make_audio, "AUDIO_FOLDER", tmp_path)
+    monkeypatch.setattr(make_audio, "make_tts", lambda: pytest.fail("Sarvam must not be called"))
+    make_audio.main([])
+    lines = make_audio.bid_lines()
+    characters = sum(len(line) for line in lines)
+    out = capsys.readouterr().out
+    assert f"{len(lines)} lines" in out and f"{characters:,} characters" in out
+    assert f"{characters * 2 / 1000:.2f} rupees" in out
+
+
+def test_script_makes_only_the_missing_lines(tmp_path, monkeypatch):
+    log = []
+    monkeypatch.setattr(make_audio, "AUDIO_FOLDER", tmp_path)
+    monkeypatch.setattr(make_audio, "make_tts", lambda: fake_tts(log))
+    monkeypatch.setattr(make_audio, "bid_lines", lambda: ["I bid two high.", "I bid three high."])
+    play_lines(Speaker(fake_tts([]), tmp_path), "I bid two high.")
+    make_audio.main(["--make"])
+    assert log == ["made 1", "made 2", "made 3"]
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_bid_result_and_new_round_are_separate_lines(monkeypatch):
     bot_will(monkeypatch, None, Bid("pair", J))
     voice = voice_game(starter="human")
     lines = voice.human_bid(Bid("pair", A)).split("\n")
     assert lines == [
-        "You bid pair of aces. Liar!",
-        "I had king of hearts, seven of clubs, two of spades. It was false. You lose.",
-        "Round 1. {my cards}I bid pair of jacks.",
+        "You bid pair of aces.",
+        "Liar!",
+        "I had king of hearts, seven of clubs, two of spades.",
+        "It was false. You lose.",
+        "Round 1.",
+        "{my cards}",
+        "I bid pair of jacks.",
     ]

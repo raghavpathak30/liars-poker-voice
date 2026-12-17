@@ -6,8 +6,13 @@ into one tool call. It never gets anyone's hidden cards.
 """
 
 import asyncio
+import hashlib
+import json
 import re
+import wave
+from pathlib import Path
 
+from livekit import rtc
 from livekit.agents import (
     Agent,
     AgentServer,
@@ -46,14 +51,34 @@ Hindi ranks: इक्का is ace, बादशाह is king, बेगम is
 If the player is not making a move, do not call a tool. Answer only: ok.
 You do not know anyone's cards."""
 
-# Stands for the player's cards in a line. Only the player's own copy is filled in.
+TTS_SETTINGS = {
+    "model": "bulbul:v4-flash",
+    "speaker": "simran_enhi_companion",
+    "target_language_code": "en-IN",
+    "output_audio_codec": "linear16",
+    "speech_sample_rate": 24000,
+    "min_buffer_size": 30,
+}
+AUDIO_FOLDER = Path(__file__).parent / "audio_cache"  # spoken lines are saved here and used again
+
+# Stands for the player's cards. It is always a line of its own, and that line is never saved.
 MY_CARDS = "{my cards}"
 
 SAY_AGAIN = "Please say the whole bid again."  # the words fit two different bids
 
 # Short lines that are always the same. Their audio is made once, when the agent starts.
 COMMON_LINES = [
-    "Your turn. No bid yet.",
+    "Your turn.",
+    "Your bid.",
+    "No bid yet.",
+    "Liar!",
+    "You call liar.",
+    "It was true. You lose.",
+    "It was true. I lose.",
+    "It was false. You lose.",
+    "It was false. I lose.",
+    "You win the game. Say new game.",
+    "I win the game. Say new game.",
     "Game over. Say new game.",
     "Which hand?",
     "Which rank?",
@@ -64,7 +89,7 @@ COMMON_LINES = [
     "That bid is not higher than the last one.",
     "There is no bid to call yet.",
     "The game is over.",
-]
+] + [f"Round {number}." for number in range(1, 6)]  # a game has at most 5 rounds
 
 # The words a player may use. A bid is refused if its rank or suit was never said.
 RANK_SAID = {
@@ -276,25 +301,78 @@ def clean_tool_name(name: str) -> str:
     return name.split("<")[0].strip()
 
 
-class Speaker:
-    """Makes the whole audio of a line before it plays, so the speech has no gaps."""
+def make_tts() -> sarvam.TTS:
+    return sarvam.TTS(**TTS_SETTINGS)
 
-    def __init__(self, tts):
+
+def bot_bid_line(bid: Bid) -> str:
+    return f"I bid {describe(bid)}."
+
+
+class Speaker:
+    """Makes the whole audio of a line before it plays, so the speech has no gaps.
+
+    The audio is saved in a folder, so each line is paid for only once.
+    """
+
+    def __init__(self, tts, folder: Path):
         self.tts = tts
+        self.folder = folder
         self.cache = {}  # line -> list of audio frames
 
-    async def prepare(self, line: str) -> list:
-        if line not in self.cache:
-            stream = self.tts.stream()
-            stream.push_text(line)
-            stream.end_input()
-            async with stream:
-                self.cache[line] = [event.frame async for event in stream]
+    def file_for(self, line: str) -> Path:
+        """A new voice, model or audio setting gives a new file name, so old audio is not used."""
+        key = json.dumps([line, TTS_SETTINGS], sort_keys=True)
+        return self.folder / (hashlib.sha256(key.encode()).hexdigest() + ".wav")
+
+    def save(self, line: str, frames: list) -> None:
+        self.folder.mkdir(exist_ok=True)
+        unfinished = self.file_for(line).with_suffix(".part")
+        with wave.open(str(unfinished), "wb") as file:
+            file.setnchannels(frames[0].num_channels)
+            file.setsampwidth(2)
+            file.setframerate(frames[0].sample_rate)
+            for frame in frames:
+                file.writeframes(bytes(frame.data))
+        unfinished.replace(self.file_for(line))  # so a half-written file is never played
+
+    def load(self, line: str) -> list:
+        """The saved audio in pieces of 0.1 seconds. Empty if there is no good file."""
+        frames = []
+        try:
+            with wave.open(str(self.file_for(line)), "rb") as file:
+                rate, channels = file.getframerate(), file.getnchannels()
+                while data := file.readframes(rate // 10):
+                    frames.append(rtc.AudioFrame(data, rate, channels, len(data) // 2 // channels))
+        except (FileNotFoundError, EOFError, wave.Error):
+            return []
+        return frames
+
+    async def prepare(self, line: str, may_save: bool = True) -> list:
+        """The audio of one line: from memory, from disk, or newly made."""
+        if not may_save:
+            return await self.make(line)
+        if not self.cache.get(line):
+            self.cache[line] = self.load(line)
+        if not self.cache[line]:
+            self.cache[line] = await self.make(line)
+            if self.cache[line]:
+                self.save(line, self.cache[line])
         return self.cache[line]
 
-    async def frames(self, text: str):
-        """The audio of one or more lines. All are started now, so the next is ready in time."""
-        tasks = [asyncio.create_task(self.prepare(line)) for line in text.split("\n")]
+    async def make(self, line: str) -> list:
+        stream = self.tts.stream()
+        stream.push_text(line)
+        stream.end_input()
+        async with stream:
+            return [event.frame async for event in stream]
+
+    async def frames(self, lines: list[tuple[str, bool]]):
+        """The audio of all the lines. Each item is a line, and whether it may be saved.
+
+        All are started now, so the next one is ready in time.
+        """
+        tasks = [asyncio.create_task(self.prepare(line, may_save)) for line, may_save in lines]
         for task in tasks:
             for frame in await task:
                 yield frame
@@ -310,9 +388,9 @@ class Speaker:
 class VoiceGame:
     """One voice session: the game, the bid records, and every line the bot speaks.
 
-    Each method returns a line. A line never names the player's new cards: it only has
-    the MY_CARDS mark, because the line is also the tool result in the chat history. "\\n" separates lines whose
-    audio is made separately.
+    Each method returns a text. "\\n" separates lines whose audio is made and saved separately.
+    A text never names the player's new cards: it only has the MY_CARDS mark, because the text
+    is also the tool result in the chat history.
     """
 
     def __init__(self, starter: str | None = None):
@@ -325,13 +403,13 @@ class VoiceGame:
         """Start a round. The bot bids at once if it has the first bid."""
         self.round += 1
         bot_starts = self.game.turn == "bot"
-        return f"Round {self.round}. {MY_CARDS}" + (self.bot_move() if bot_starts else "Your bid.")
+        return f"Round {self.round}.\n{MY_CARDS}\n" + (self.bot_move() if bot_starts else "Your bid.")
 
     def for_player(self, line: str) -> str:
-        return line.replace(MY_CARDS, f"Your cards: {show(self.game.hands['human'])}. ")
+        return line.replace(MY_CARDS, f"Your cards: {show(self.game.hands['human'])}.")
 
-    def for_model(self, line: str) -> str:
-        return line.replace(MY_CARDS, "")
+    def for_model(self, text: str) -> str:
+        return " ".join(line for line in text.split("\n") if line != MY_CARDS)
 
     def new_game(self) -> str:
         self.game = Game()
@@ -348,7 +426,7 @@ class VoiceGame:
         """The fixed answer when the player says something that is not a move."""
         if self.game.winner:
             return "Game over. Say new game."
-        return f"Your turn. {self.repeat_last_bid()}"  # the bot always moves at once
+        return f"Your turn.\n{self.repeat_last_bid()}"  # the bot always moves at once
 
     def bot_move(self) -> str:
         game = self.game
@@ -356,14 +434,14 @@ class VoiceGame:
         if bid is None:
             return "Liar!\n" + self.call_liar("bot")
         game.make_bid("bot", bid)
-        return f"I bid {describe(bid)}."
+        return bot_bid_line(bid)
 
     def human_bid(self, bid: Bid) -> str:
         own_cards = self.game.hands["human"]
         opening = not self.game.bids
         rounds_result = self.last_result
         self.game.make_bid("human", bid)
-        text = f"You bid {describe(bid)}. " + self.bot_move()
+        text = f"You bid {describe(bid)}.\n" + self.bot_move()
 
         bot_called = self.last_result is not rounds_result
         caught = bot_called and self.last_result.loser == "human"
@@ -380,7 +458,7 @@ class VoiceGame:
         self.last_result = result
         loser = "You lose" if result.loser == "human" else "I lose"
         text = (
-            f"I had {show(result.hands['bot'])}. "
+            f"I had {show(result.hands['bot'])}.\n"
             f"It was {'true' if result.was_true else 'false'}. {loser}."
         )
         if self.game.winner:
@@ -464,11 +542,11 @@ class LiarsPokerAgent(Agent):
             self.speak(self.voice.status())
             self.heard = ""
 
-    def speak(self, line: str) -> None:
-        """Print and play a line for the player. It is kept out of the model's history."""
-        text = self.voice.for_player(line)
-        audio = self.speaker.frames(text)
-        text = text.replace("\n", " ")
+    def speak(self, text: str) -> None:
+        """Print and play a text for the player. It is kept out of the model's history."""
+        lines = [(self.voice.for_player(line), line != MY_CARDS) for line in text.split("\n")]
+        audio = self.speaker.frames(lines)  # the line with the player's cards is not saved
+        text = " ".join(line for line, _ in lines)
         self.print_screen(text)
         self.session.say(text, audio=audio, add_to_chat_ctx=False)
 
@@ -558,14 +636,7 @@ def make_session() -> AgentSession:
             keyterms=KEY_TERMS,
         ),
         llm=sarvam.LLM(model="sarvam-105b", temperature=0),
-        tts=sarvam.TTS(
-            model="bulbul:v4-flash",
-            speaker="simran_enhi_companion",
-            target_language_code="en-IN",
-            output_audio_codec="linear16",
-            speech_sample_rate=24000,
-            min_buffer_size=30,
-        ),
+        tts=make_tts(),
         vad=None,  # Sarvam finds the start and end of speech
         turn_handling={
             "turn_detection": "stt",
@@ -584,7 +655,7 @@ server = AgentServer()
 async def entrypoint(ctx: JobContext) -> None:
     session = make_session()
     session.tts.prewarm()  # open the connection now, so the first line starts sooner
-    speaker = Speaker(session.tts)
+    speaker = Speaker(session.tts, AUDIO_FOLDER)
     await session.start(agent=LiarsPokerAgent(speaker), room=ctx.room)
     await speaker.prepare_common_lines()
 

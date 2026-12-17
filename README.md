@@ -9,9 +9,13 @@ not shown in a game yet. You can also play in the terminal by typing.
     uv run --env-file .env python agent.py console    # play by voice
     uv run python play.py                             # play by typing
     uv run pytest                                     # run all the tests
+    uv run --env-file .env python make_audio.py       # count what is missing from the saved audio
 
 Voice needs a `.env` file with `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`
 and `SARVAM_API_KEY`. Use headphones, so that the bot does not hear itself.
+
+Every spoken line is saved in `audio_cache/` and used again, except the line with your
+cards. `make_audio.py --make` makes all 388 bids the bot can say. It uses Sarvam credits.
 
 ## Credit
 
