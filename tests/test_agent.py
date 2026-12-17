@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import random
 import re
 from types import SimpleNamespace
@@ -29,9 +30,11 @@ from rich.console import ColorSystem
 from livekit.agents import APIError, APIStatusError, StopResponse
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.rtc import AudioFrame
+from page_state import write_state
 from play import show
+from report import full_report, make_report
 from turn_log import TurnLog
-from rules import HANDS, SUITS, Bid, Card, describe, is_valid, make_deck
+from rules import HANDS, SUITS, Bid, Card, describe, is_higher, is_valid, make_deck
 
 J, Q, K, A = 11, 12, 13, 14
 
@@ -368,7 +371,7 @@ def test_records_are_kept_when_a_new_game_starts(monkeypatch):
 
 
 @pytest.fixture
-def liars_agent(monkeypatch, tmp_path):
+def liars_agent(monkeypatch, tmp_path, tmp_path_factory):
     said = []
 
     can_interrupt = []
@@ -379,7 +382,9 @@ def liars_agent(monkeypatch, tmp_path):
         can_interrupt.append(allow_interruptions)
 
     monkeypatch.setattr(LiarsPokerAgent, "session", SimpleNamespace(say=say))
-    liar = LiarsPokerAgent(Speaker(tts=None, folder=None), TurnLog(tmp_path / "log" / "turns.jsonl"))
+    log = TurnLog(tmp_path / "log" / "turns.jsonl")
+    state_file = tmp_path_factory.mktemp("page") / "state.json"
+    liar = LiarsPokerAgent(Speaker(tts=None, folder=None), log, state_file)
     liar.voice = voice_game()
     agent.new_errors.clear()
     liar.said = said
@@ -1321,6 +1326,140 @@ def test_logged_error_is_one_line_on_the_screen_and_whole_in_the_file(debug_log,
         logging.getLogger("livekit.agents").exception("failed to say text")  # LiveKit often does this
     assert capsys.readouterr().out == "Error: failed to say text (RuntimeError)\n"
     assert "a long story" in debug_log.read_text()
+
+
+# --- state.json, for the web page ---
+
+
+def state_of(liars_agent):
+    return json.loads(liars_agent.state_file.read_text(encoding="utf-8"))
+
+
+def short(cards):
+    """The cards as the page gets them."""
+    names = {11: "J", 12: "Q", 13: "K", 14: "A"}
+    cards = sorted(cards, key=lambda card: card.rank, reverse=True)
+    return [{"rank": names.get(card.rank, str(card.rank)), "suit": card.suit} for card in cards]
+
+
+def bot_state(new_state):
+    return SimpleNamespace(old_state="listening", new_state=new_state, created_at=1.0)
+
+
+def test_state_in_the_middle_of_a_round(liars_agent, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", K))
+    hear(liars_agent, "pair of nines")
+    assert state_of(liars_agent) == {
+        "turn": "human",
+        "winner": None,
+        "bot_talking": False,
+        "last_bid": "pair of kings",
+        "heard": "pair of nines",
+        "bot_card_count": 3,
+        "my_cards": short(HUMAN_CARDS),
+        "reveal": None,
+        "report": None,
+    }
+
+
+def test_state_says_when_the_bot_is_talking(liars_agent):
+    liars_agent.on_bot_state(bot_state("speaking"))
+    assert state_of(liars_agent)["bot_talking"] is True
+    liars_agent.on_bot_state(bot_state("listening"))
+    assert state_of(liars_agent)["bot_talking"] is False
+
+
+def test_state_has_the_words_as_soon_as_they_are_heard(waiting):
+    asyncio.run(waiting.turn("pair of"))  # the bot still waits for more words
+    assert waiting.said == []
+    assert state_of(waiting)["heard"] == "pair of"
+
+
+def test_both_hands_are_shown_after_liar_until_my_next_bid(liars_agent, monkeypatch):
+    bot_will(monkeypatch, None, Bid("pair", 2), Bid("four_of_a_kind", A))
+    hear(liars_agent, "pair of aces")
+    reveal = {
+        "bid": "pair of aces",
+        "bidder": "human",
+        "was_true": False,
+        "loser": "human",
+        "my_cards": short(HUMAN_CARDS),
+        "bot_cards": short(BOT_CARDS),
+    }
+    assert state_of(liars_agent)["reveal"] == reveal
+    liars_agent.voice.game.turn, liars_agent.voice.game.bids = "human", [Bid("pair", 2)]
+    hear(liars_agent, "What are my cards?")
+    hear(liars_agent, "high card two")  # refused, because it is too low
+    assert state_of(liars_agent)["reveal"] == reveal
+    hear(liars_agent, "pair of nines")
+    assert state_of(liars_agent)["reveal"] is None
+
+
+def test_state_has_the_report_after_the_game_until_a_new_game(liars_agent, monkeypatch):
+    finish_game(liars_agent, monkeypatch)
+    state = state_of(liars_agent)
+    assert state["winner"] == "bot"
+    assert state["report"].startswith("Tell report\nBids: 1\n")
+    assert state["reveal"]["loser"] == "human"
+    liars_agent.heard = "new game"
+    bot_will(monkeypatch, Bid("pair", 2))
+    asyncio.run(liars_agent.new_game(None))
+    state = state_of(liars_agent)
+    assert (state["winner"], state["report"], state["reveal"]) == (None, None, None)
+
+
+def test_page_never_reads_half_a_file(tmp_path, monkeypatch):
+    """The old state stays until the new one is complete."""
+    path = tmp_path / "state.json"
+    write_state(path, {"turn": "human"})
+    seen = []
+    real_replace = os.replace
+    monkeypatch.setattr(os, "replace", lambda new, old: (
+        seen.append((json.loads(open(old).read()), json.loads(open(new).read()))), real_replace(new, old)))
+    write_state(path, {"turn": "bot"})
+    assert seen == [({"turn": "human"}, {"turn": "bot"})]
+    assert [file.name for file in tmp_path.iterdir()] == ["state.json"]
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_state_never_has_the_bots_cards_before_they_are_shown(liars_agent, monkeypatch, seed):
+    """Play a full game with the real bot, and check the file after every single write."""
+    random.seed(seed)
+    voice = liars_agent.voice = VoiceGame()
+    checked = []
+
+    def write_and_check(path, state):
+        write_state(path, state)
+        state, game = state_of(liars_agent), voice.game
+        reveal = state.pop("reveal")
+        if reveal:  # only the cards of a round that is over
+            assert reveal["bot_cards"] == short(voice.last_result.hands["bot"])
+            assert game.winner or voice.last_result.hands is not game.hands
+        assert state.pop("my_cards") == short(game.hands["human"])
+        assert state.pop("bot_card_count") == len(game.hands["bot"])
+        assert state.pop("last_bid") == (describe(game.bids[-1]) if game.bids else None)
+        assert " ".join(said).endswith(state.pop("heard") or "")  # only my own words
+        assert state.pop("report") == (full_report(make_report(voice.records)) if game.winner else None)
+        assert state.pop("turn") == game.turn
+        assert state.pop("winner") == game.winner
+        assert isinstance(state.pop("bot_talking"), bool)
+        assert state == {}  # nothing that this test does not know
+        checked.append(bool(reveal))
+
+    monkeypatch.setattr(agent, "write_state", write_and_check)
+    said = []
+    liars_agent.speak(voice.start_text())
+    while voice.game.winner is None:
+        last = voice.game.bids[-1] if voice.game.bids else None
+        higher = [bid for bid in all_bids() if last is None or is_higher(bid, last)]
+        move = describe(random.choice(higher[:15])) if higher and random.random() < 0.7 else "liar"
+        for words in (random.choice(["Ever.", "What are my cards?", "high card two"]), move):
+            said.append(words)
+            if hear(liars_agent, words):
+                liars_agent.say_status()  # what happens when the model calls no tool
+            liars_agent.on_bot_state(bot_state("speaking"))
+            liars_agent.on_bot_state(bot_state("listening"))
+    assert len(checked) > 20 and True in checked and False in checked
 
 
 # --- when the Sarvam credits are finished ---

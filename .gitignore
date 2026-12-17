@@ -5,3 +5,4 @@ __pycache__/
 audio_cache/
 turns.jsonl
 debug.log
+state.json*

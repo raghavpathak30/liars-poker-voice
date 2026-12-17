@@ -35,6 +35,7 @@ from livekit.plugins import sarvam
 
 from bot import choose_move
 from game import Game, RoundResult
+from page_state import make_state, write_state
 from play import show
 from report import WARNING, BidRecord, full_report, make_report, spoken_report
 from rules import HANDS, SUITS, Bid, describe
@@ -67,6 +68,7 @@ TTS_SETTINGS = {
     "min_buffer_size": 30,
 }
 AUDIO_FOLDER = Path(__file__).parent / "audio_cache"  # spoken lines are saved here and used again
+STATE_FILE = Path(__file__).parent / "state.json"  # what the web page shows
 LOG_FILE = Path(__file__).parent / "turns.jsonl"  # one line per turn, with no card values
 
 DEBUG_LOG = Path(__file__).parent / "debug.log"  # everything LiveKit and Sarvam write, new each run
@@ -512,7 +514,7 @@ class VoiceGame:
         self.game = Game(starter)
         self.round = 0
         self.records: list[BidRecord] = []  # kept across all games in the session
-        self.last_result: RoundResult | None = None
+        self.last_result: RoundResult | None = None  # the last reveal, until my next bid
 
     def start_text(self) -> str:
         """Start a round. The bot bids at once if it has the first bid."""
@@ -554,11 +556,11 @@ class VoiceGame:
     def human_bid(self, bid: Bid, pause: float | None = None) -> str:
         own_cards = self.game.hands["human"]
         opening = not self.game.bids
-        rounds_result = self.last_result
         self.game.make_bid("human", bid)
+        self.last_result = None
         text = f"You bid {describe(bid)}.\n" + self.bot_move()
 
-        bot_called = self.last_result is not rounds_result
+        bot_called = self.last_result is not None
         caught = bot_called and self.last_result.loser == "human"
         self.records.append(BidRecord(bid, own_cards, pause, caught, opening))
         return self.add_report(text)
@@ -588,10 +590,13 @@ class VoiceGame:
 
 
 class LiarsPokerAgent(Agent):
-    def __init__(self, speaker: Speaker, log: TurnLog) -> None:
+    def __init__(self, speaker: Speaker, log: TurnLog, state_file: Path) -> None:
         super().__init__(instructions=INSTRUCTIONS)
         self.speaker = speaker
         self.log = log
+        self.state_file = state_file
+        self.bot_talking = False
+        self.last_heard: str | None = None  # for the page. It stays until the player talks again
         self.understood: str | None = None  # the move that was read from the words, for the log
         self.voice = VoiceGame()
         self.heard = ""  # the player's words that are not answered yet, with "ace" for "S"
@@ -603,11 +608,23 @@ class LiarsPokerAgent(Agent):
         self.waiting: asyncio.Task | None = None  # runs while an unfinished bid gets more time
 
     async def on_enter(self) -> None:
-        self.session.on("agent_state_changed", self.log.bot_state)
+        self.session.on("agent_state_changed", self.on_bot_state)
         self.session.on("user_state_changed", self.log.player_state)
         self.session.on("error", self.on_error)
         self.session.on("close", lambda _: self.log.close())
         self.speak(self.voice.start_text())
+
+    def on_bot_state(self, event) -> None:
+        self.log.bot_state(event)
+        self.bot_talking = event.new_state == "speaking"
+        self.update_page()
+
+    def update_page(self) -> None:
+        voice = self.voice
+        state = make_state(
+            voice.game, voice.last_result, voice.records, self.last_heard, self.bot_talking
+        )
+        write_state(self.state_file, state)
 
     def on_error(self, event) -> None:
         """Log only the kind of error, because the full text could hold anything."""
@@ -640,6 +657,8 @@ class LiarsPokerAgent(Agent):
         """The player stopped talking. Only words that code cannot read go on to the model."""
         self.stop_waiting()  # the player went on
         self.remember(new_message.text_content or "")
+        self.last_heard = self.really_heard
+        self.update_page()
         self.understood = None
         self.log.words(new_message.metrics.get("stopped_speaking_at", time.time()))
         if self.first_try:  # if the bid was misheard, its next tries keep this pause
@@ -728,6 +747,7 @@ class LiarsPokerAgent(Agent):
         audio = self.speaker.frames(lines)  # the line with the player's cards is not saved
         text = " ".join(line for line, _ in lines)
         self.print_screen(text)
+        self.update_page()
         self.log.answered(hide_cards(self.really_heard, self.heard), self.understood)
         self.asked_rank = text == "Which rank?"
         self.session.say(
@@ -863,7 +883,8 @@ async def entrypoint(ctx: JobContext) -> None:
     session = make_session()
     session.tts.prewarm()  # open the connection now, so the first line starts sooner
     speaker = Speaker(session.tts, AUDIO_FOLDER)
-    await session.start(agent=LiarsPokerAgent(speaker, TurnLog(LOG_FILE)), room=ctx.room)
+    agent = LiarsPokerAgent(speaker, TurnLog(LOG_FILE), STATE_FILE)
+    await session.start(agent=agent, room=ctx.room)
     await speaker.prepare_common_lines()
 
 

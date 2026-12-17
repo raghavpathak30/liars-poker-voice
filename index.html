@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liar's Poker</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light; }
+  body { margin: 1rem 2vw; background: white; color: black; font: 1.4rem/1.4 system-ui, sans-serif; }
+  p { margin: 0 0 0.3rem; }
+  h2 { margin: 1.2rem 0 0.3rem; font-size: 1.4rem; }
+  #turn { font-size: 2rem; font-weight: bold; }
+  .red { color: #c00000; }
+  .cards { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+  .hand { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 0.4rem; }
+  .card { padding: 0 0.4rem; border: 2px solid black; border-radius: 0.4rem; font-weight: bold; }
+  /* Five cards fit in one row. On a laptop the letters are 2 to 3 cm high. */
+  #my-cards { gap: 1.5vw; margin-top: 0.6rem; font-size: min(13vw, 24vh); line-height: 1.05; }
+  #my-cards .card { width: 1.3em; padding: 0; text-align: center; }
+  #my-cards .suit { display: block; }
+  #report-text { margin-top: 1.2rem; white-space: pre-line; }
+  button { padding: 0.4rem 1rem; border: 2px solid black; background: white; color: black; font: inherit; }
+</style>
+</head>
+<body>
+<p id="turn">Waiting for the game</p>
+<div id="game" hidden>
+  <p>Last bid: <strong id="last-bid"></strong></p>
+  <p>Heard: <span id="heard"></span></p>
+  <p>The bot has <span id="bot-count"></span></p>
+  <div id="my-cards" class="cards"></div>
+
+  <section id="reveal" hidden>
+    <h2 id="result"></h2>
+    <div class="hand">You had: <span id="shown-mine" class="cards"></span></div>
+    <div class="hand">The bot had: <span id="shown-bot" class="cards"></span></div>
+  </section>
+
+  <section id="report" hidden>
+    <p id="report-text"></p>
+    <button id="copy" type="button">Copy report</button>
+  </section>
+</div>
+
+<script>
+// "︎" asks for a plain text sign, not an emoji.
+const SIGNS = {spades: "♠︎", hearts: "♥︎", diamonds: "♦︎", clubs: "♣︎"};
+const $ = (id) => document.getElementById(id);
+let lastText = "";  // the state that is on the page now
+
+function card({rank, suit}) {
+  const box = document.createElement("span");
+  box.className = suit === "hearts" || suit === "diamonds" ? "card red" : "card";
+  box.setAttribute("role", "img");
+  box.setAttribute("aria-label", `${rank} of ${suit}`);
+  const sign = document.createElement("span");
+  sign.className = "suit";
+  sign.textContent = SIGNS[suit];
+  box.append(rank, sign);
+  return box;
+}
+
+function turnText(state) {
+  const talking = state.bot_talking ? "The bot is talking." : "The bot is quiet.";
+  if (state.winner) {
+    return `Game over. ${state.winner === "human" ? "You win" : "The bot wins"}. ${talking}`;
+  }
+  return `${state.turn === "human" ? "Your turn" : "The bot's turn"}. ${talking}`;
+}
+
+function resultText({bid, bidder, was_true, loser}) {
+  const owner = bidder === "human" ? "Your bid" : "The bot's bid";
+  return `${owner}, ${bid}, was ${was_true ? "true" : "false"}. ${loser === "human" ? "You" : "The bot"} lost the round.`;
+}
+
+function show(state) {
+  $("game").hidden = false;
+  $("turn").textContent = turnText(state);
+  $("last-bid").textContent = state.last_bid ?? "none";
+  $("heard").textContent = state.heard ?? "nothing yet";
+  $("bot-count").textContent = `${state.bot_card_count} cards`;
+  $("my-cards").replaceChildren(...state.my_cards.map(card));
+
+  $("reveal").hidden = !state.reveal;
+  if (state.reveal) {
+    $("result").textContent = resultText(state.reveal);
+    $("shown-mine").replaceChildren(...state.reveal.my_cards.map(card));
+    $("shown-bot").replaceChildren(...state.reveal.bot_cards.map(card));
+  }
+
+  $("report").hidden = !state.report;
+  if ($("report-text").textContent !== (state.report ?? "")) {
+    $("report-text").textContent = state.report ?? "";
+    $("copy").textContent = "Copy report";
+  }
+}
+
+async function read() {
+  try {
+    const answer = await fetch("state.json");
+    if (answer.ok) {
+      const text = await answer.text();
+      if (text !== lastText) {
+        show(JSON.parse(text));
+        lastText = text;
+      }
+    } else {
+      $("turn").textContent = "Waiting for the game. Start agent.py.";
+      lastText = "";
+    }
+  } catch {
+    $("turn").textContent = "No answer. Is web.py running?";
+    lastText = "";
+  }
+  setTimeout(read, 500);
+}
+
+$("copy").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText($("report-text").textContent);
+    $("copy").textContent = "Copied";
+  } catch {
+    $("copy").textContent = "Could not copy. Select the text instead.";
+  }
+});
+
+read();
+</script>
+</body>
+</html>

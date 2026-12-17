@@ -58,7 +58,7 @@ This is a take-home task. I have 5 to 6 hours in total, and I must explain and c
 - Text to speech: `sarvam.TTS`, model `bulbul:v4-flash`
 - LLM: a Sarvam 105B model. Test that tool calling works before building on it.
 - Use `vad=None` and `turn_handling={"turn_detection": "stt"}`. Start with endpointing `min_delay` at 0.6, because people pause in the middle of a bid. Make it one setting.
-- FastAPI for one token endpoint and one static HTML page.
+- Python's standard library for the web page: no FastAPI and no token endpoint. The page only shows the game. Sound stays in the LiveKit console.
 
 Read the current LiveKit and Sarvam docs before you write voice code. If the docs disagree with this file, tell me and follow the docs.
 
@@ -73,8 +73,9 @@ Keys go in `.env`, and `.env` goes in `.gitignore` before the first commit. The 
 | `bot.py` | the bot's choice of move |
 | `report.py` | the tell report |
 | `agent.py` | the voice agent and its tools |
-| `web.py`, `index.html` | token endpoint, and a page with my cards, card counts, last bid and whose turn |
-| `tests/` | tests for rules, game, bot and report |
+| `page_state.py` | what the page may see. The agent writes it to `state.json` |
+| `web.py`, `index.html` | a small web server, and a page that shows the game |
+| `tests/` | tests for rules, game, bot, report, voice agent and page |
 
 ## 6. Build in this order. Stop after each step and wait for me.
 
@@ -107,7 +108,13 @@ Note: I planned to write `rules.py` myself, but Claude Code wrote it and I studi
 
 **Step 3: voice.** Connect the game to LiveKit. Tools: `make_bid(hand, rank, second_rank, suit)`, `call_liar()`, `repeat_last_bid()`, `new_game()`. Test it with the LiveKit console before making the page.
 
-**Step 4: page.** One plain HTML page that works on a phone. Show my cards, how many cards each player has, the last bid, whose turn it is, and all the cards at the reveal.
+**Step 4: page.** The page only shows the game. Sound stays in the console.
+- After every change, the agent writes `state.json`. It writes a temporary file and renames it, so the page never reads half a file.
+- `web.py` uses only Python's standard library. It serves `index.html` and `state.json`, and nothing else, on 127.0.0.1.
+- `index.html` is one plain file that reads `state.json` every half second.
+- Show, from top to bottom: whose turn it is and if the bot is talking, the last bid, what was heard, the bot's card count, and my cards, large. After "liar", show both hands and who lost, until my next bid. After a game, show the tell report with a button that copies it.
+- White background, black text, red for hearts and diamonds, system font. No gradients, emoji or animation. My cards must be readable from 2 metres.
+- `state.json` must never contain the bot's cards before they are shown.
 
 **Step 5: tell report.**
 - A bid is a **bluff** if I hold none of the cards I named, when I make the bid. Otherwise it is **honest**.
