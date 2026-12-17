@@ -10,7 +10,7 @@ Build a voice opponent for Liar's Poker, the college version played with cards a
 
 After each game, it gives the human a "tell report": how often they bluffed and how often they were caught. After enough bids, usually a few games, it also gives their middle pause before bluffs and before honest bids.
 
-My friend Kushagra Garg already made a website for this game (github.com/USI-27/Liars-Poker). I gave him the rules and wrote none of its code. Use it only to understand the game. Do not copy code from it.
+My friend Udbhav Singh already made a website for this game (github.com/USI-27/Liars-Poker). I gave him the rules and wrote none of its code. Use it only to understand the game. Do not copy code from it.
 
 This is a take-home task. I have 5 to 6 hours in total, and I must explain and change every part of it live on a screen share. Keep the code small and plain. Do not add anything I did not ask for.
 
@@ -95,7 +95,7 @@ Note: I planned to write `rules.py` myself, but Claude Code wrote it and I studi
 - For any claim, the bot estimates the chance that it is true: deal the unknown cards at random 400 times and count.
 - **It reads your bids.** Someone who bids "pair of kings" is more likely to hold a king. So when counting, a random deal's weight is 4 to the power of the number of useful cards the human holds (`USEFUL_CARD = 4`). Count only cards the bid needs: at most 2 for a pair, 2 of each rank for two pair, 3 + 2 for a full house, 5 for a straight or flush. Example: Q-Q-8 gives weight 64 for "queens and eights".
 - It uses all of the human's bids in this round, not just the latest, and multiplies their weights.
-- The idea of reading bids comes from the website's bot, so credit Kushagra Garg in the README. The weights are now different. Write the code fresh.
+- The idea of reading bids comes from the website's bot, so credit Udbhav Singh in the README. The weights are now different. Write the code fresh.
 - **It raises to the HIGHEST bid that it believes is at least 50% likely.** Not the lowest.
 - It calls "liar" when the last bid is more likely to be false than its own chosen raise is to be true.
 - About 1 time in 10 it bids something only 20% to 50% likely, so that it also bluffs.

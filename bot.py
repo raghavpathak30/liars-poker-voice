@@ -1,7 +1,7 @@
 """The bot's choice of move.
 
 The bot sees only its own cards, how many cards the human holds, and the bids.
-The idea of reading the human's bids comes from Kushagra Garg's Liar's Poker
+The idea of reading the human's bids comes from Udbhav Singh's Liar's Poker
 website. The weights and the code here are different.
 """
 
