@@ -1,21 +1,23 @@
 """The voice agent. Run: uv run --env-file .env python agent.py console
 
-Code decides and speaks every game line. The model only turns what the player
-said into one tool call. It never gets anyone's hidden cards.
+Code decides and speaks every line. The model sees only the player's current words
+and turns them into one tool call. It never gets anyone's hidden cards.
 """
 
+import asyncio
 import re
 
 from livekit.agents import (
     Agent,
     AgentServer,
     AgentSession,
+    APIError,
     JobContext,
     RunContext,
     cli,
     function_tool,
 )
-from livekit.agents.llm import ToolResult
+from livekit.agents.llm import ChatContext, ToolResult
 from livekit.plugins import sarvam
 
 from bot import choose_move
@@ -26,6 +28,8 @@ from rules import HANDS, SUITS, Bid, describe
 
 MIN_DELAY = 0.6  # seconds to wait after the player stops, because people pause in a bid
 SILENCE_MS = 400  # silence that Sarvam needs before it says "the player stopped"
+SPEECH_THRESHOLD = 0.6  # how sure Sarvam must be that a sound is speech, from 0 to 1
+MIN_SPEECH_MS = 120  # shorter sounds are ignored. "liar" and "झूठ" still work
 
 # Words that speech to text gets wrong without help. "aces" is not here on purpose:
 # with it in the list, "eights" was heard as "aces".
@@ -34,8 +38,26 @@ KEY_TERMS = ["spades", "hearts", "diamonds", "clubs", "flush", "fours", "eights"
 INSTRUCTIONS = """You are the ears of a Liar's Poker game. The player speaks Hindi, English or a mix.
 When the player makes a move, call exactly one tool. Use only words the player said. If a
 rank or suit was not said, leave it out of make_bid. Never fill it in yourself.
-If the player is only chatting, answer with one short, friendly sentence. Never say a bid
-yourself, and never explain your thinking. You do not know anyone's cards."""
+Hindi ranks: इक्का is ace, बादशाह is king, बेगम is queen, गुलाम is jack.
+"Jack hi" means "jack high", which is a high_card bid. "3 इक्के" is three_of_a_kind with rank ace.
+If the player is not making a move, do not call a tool. Answer only: ok.
+You do not know anyone's cards."""
+
+# Stands for the player's cards in a line. Only the player's own copy is filled in.
+MY_CARDS = "{my cards}"
+
+# Short lines that are always the same. Their audio is made once, when the agent starts.
+COMMON_LINES = [
+    "Your turn. No bid yet.",
+    "Game over. Say new game.",
+    "Which hand?",
+    "Which rank?",
+    "Which suit?",
+    "Which two ranks?",
+    "That bid is not higher than the last one.",
+    "There is no bid to call yet.",
+    "The game is over.",
+]
 
 # The words a player may use. A bid is refused if its rank or suit was never said.
 RANK_SAID = {
@@ -67,46 +89,65 @@ LIAR_SAID = ["liar", "lie", "lying", "bluff", "bluffing", "believe", "jhooth", "
              "झूठ", "झूठा", "झूठे", "झूठी", "मानता", "मानती", "यकीन"]
 NEW_GAME_SAID = ["new", "again", "restart", "start", "नया", "नई", "नयी", "फिर", "दोबारा", "शुरू"]
 
-# The number in "two pair" or "3 of a kind" is a count, not a rank.
-COUNT = re.compile(r"(two|2|दो|three|3|तीन|four|4|चार) (pair|of a kind)", re.IGNORECASE)
-
-
 def words_in(text: str) -> list[str]:
     """Lower-case words without punctuation. "Nines" becomes "nine", and "9s" becomes "9"."""
     words = re.split(r"[\s\-'’\".,;:!?।]+", text.lower())
     return [word.removesuffix("s") for word in words if word]
 
 
-def find_said(value: str | None, table: dict, heard: str):
+def said_one_of(names: list[str], text: str) -> bool:
+    return any(word in names for word in words_in(text))
+
+
+def drop_counts(words: list[str]) -> list[str]:
+    """Drop a number that only counts cards, such as the 3 in "3 kings" or "3 of a kind"."""
+    counts = RANK_SAID[2] + RANK_SAID[3] + RANK_SAID[4]
+    counted = ["pair", "of"] + [name for names in RANK_SAID.values() for name in names]
+    kept = []
+    next_word = ""  # the word after this one, or "" if that word was a count
+    for word in reversed(words):  # from the right, so "three threes two kings" keeps "threes"
+        if word in counts and next_word in counted:
+            next_word = ""
+        else:
+            kept.append(word)
+            next_word = word
+    return kept
+
+
+def find_said(value: str | None, table: dict, said: list[str]):
     """Find the rank or suit the model gave. None if it is empty or the player never said it."""
     for key, names in table.items():
         if value and any(word in names for word in words_in(value)):
-            return key if any(word in names for word in words_in(heard)) else None
+            return key if any(word in names for word in said) else None
     return None
+
+
+class UnfinishedBid(ValueError):
+    """A part of the bid is missing. The message is the question to ask."""
 
 
 def read_bid(
     hand: str, rank: str | None, second_rank: str | None, suit: str | None, heard: str
 ) -> Bid:
-    """Turn the model's words into a bid. If a part is missing, raise ValueError with a question."""
+    """Turn the model's words into a bid. If a part is missing, raise UnfinishedBid."""
     if hand not in HANDS:
-        raise ValueError("Which hand do you want to bid?")
-    heard = COUNT.sub("", heard)
-    first = find_said(rank, RANK_SAID, heard)
-    second = find_said(second_rank, RANK_SAID, heard)
-    said_suit = find_said(suit, SUIT_SAID, heard)
+        raise UnfinishedBid("Which hand?")
+    said = drop_counts(words_in(heard))
+    first = find_said(rank, RANK_SAID, said)
+    second = find_said(second_rank, RANK_SAID, said)
+    said_suit = find_said(suit, SUIT_SAID, said)
 
     if hand in ("two_pair", "full_house"):
         if first is None or second is None or first == second:
-            raise ValueError("Which two ranks do you want to bid?")
+            raise UnfinishedBid("Which two ranks?")
         if hand == "two_pair":
             return Bid(hand, max(first, second), min(first, second))
         return Bid(hand, first, second)
     if first is None:
-        raise ValueError("Which rank do you want to bid?")
+        raise UnfinishedBid("Which rank?")
     if hand in ("flush", "straight_flush"):
         if said_suit is None:
-            raise ValueError("Which suit do you want to bid?")
+            raise UnfinishedBid("Which suit?")
         return Bid(hand, first, suit=said_suit)
     return Bid(hand, first)
 
@@ -116,43 +157,87 @@ def clean_tool_name(name: str) -> str:
     return name.split("<")[0].strip()
 
 
+class Speaker:
+    """Makes the whole audio of a line before it plays, so the speech has no gaps."""
+
+    def __init__(self, tts):
+        self.tts = tts
+        self.cache = {}  # line -> list of audio frames
+
+    async def prepare(self, line: str) -> list:
+        if line not in self.cache:
+            stream = self.tts.stream()
+            stream.push_text(line)
+            stream.end_input()
+            async with stream:
+                self.cache[line] = [event.frame async for event in stream]
+        return self.cache[line]
+
+    async def frames(self, text: str):
+        """The audio of one or more lines. All are started now, so the next is ready in time."""
+        tasks = [asyncio.create_task(self.prepare(line)) for line in text.split("\n")]
+        for task in tasks:
+            for frame in await task:
+                yield frame
+
+    async def prepare_common_lines(self) -> None:
+        for line in COMMON_LINES:
+            try:
+                await self.prepare(line)
+            except APIError:
+                pass  # it is made later, when it is needed
+
+
 class VoiceGame:
     """One voice session: the game, the bid records, and every line the bot speaks.
 
-    Each method returns the line to speak. The same line is the tool result that the
-    model gets, so it must never name a hidden card.
+    Each method returns a line. A line never names the player's new cards: it only has
+    the MY_CARDS mark, because the line is also the tool result in the chat history. "\\n" separates lines whose
+    audio is made separately.
     """
 
     def __init__(self, starter: str | None = None):
         self.game = Game(starter)
+        self.round = 0
         self.records: list[BidRecord] = []  # kept across all games in the session
         self.last_result: RoundResult | None = None
 
     def start_text(self) -> str:
         """Start a round. The bot bids at once if it has the first bid."""
-        counts = self.game.card_counts
-        text = f"New round. You have {counts['human']} cards and I have {counts['bot']}. "
-        if self.game.turn == "bot":
-            return text + self.bot_move()
-        return text + "You bid first."
+        self.round += 1
+        bot_starts = self.game.turn == "bot"
+        return f"Round {self.round}. {MY_CARDS}" + (self.bot_move() if bot_starts else "Your bid.")
+
+    def for_player(self, line: str) -> str:
+        return line.replace(MY_CARDS, f"Your cards: {show(self.game.hands['human'])}. ")
+
+    def for_model(self, line: str) -> str:
+        return line.replace(MY_CARDS, "")
 
     def new_game(self) -> str:
         self.game = Game()
+        self.round = 0
         self.last_result = None
         return self.start_text()
 
     def repeat_last_bid(self) -> str:
         if not self.game.bids:
-            return "There is no bid yet."
-        return f"The last bid is {describe(self.game.bids[-1])}."
+            return "No bid yet."
+        return f"Last bid: {describe(self.game.bids[-1])}."
+
+    def status(self) -> str:
+        """The fixed answer when the player says something that is not a move."""
+        if self.game.winner:
+            return "Game over. Say new game."
+        return f"Your turn. {self.repeat_last_bid()}"  # the bot always moves at once
 
     def bot_move(self) -> str:
         game = self.game
         bid, _ = choose_move(game.hands["bot"], len(game.hands["human"]), game.bids)
         if bid is None:
-            return "I call liar. " + self.call_liar("bot")
+            return "Liar!\n" + self.call_liar("bot")
         game.make_bid("bot", bid)
-        return f"I bid {describe(bid)}. Your move."
+        return f"I bid {describe(bid)}."
 
     def human_bid(self, bid: Bid) -> str:
         own_cards = self.game.hands["human"]
@@ -168,8 +253,7 @@ class VoiceGame:
         return text
 
     def human_calls_liar(self) -> str:
-        bid = f" on {describe(self.game.bids[-1])}" if self.game.bids else ""
-        return f"You call liar{bid}. " + self.call_liar("human")
+        return "You call liar.\n" + self.call_liar("human")
 
     def call_liar(self, player: str) -> str:
         """Reveal the round. The next round is already dealt, so use only the result's cards."""
@@ -178,62 +262,90 @@ class VoiceGame:
         loser = "You lose" if result.loser == "human" else "I lose"
         text = (
             f"I had {show(result.hands['bot'])}. "
-            f"The bid is {'true' if result.was_true else 'false'}. {loser} the round. "
+            f"It was {'true' if result.was_true else 'false'}. {loser}."
         )
         if self.game.winner:
             winner = "You win" if self.game.winner == "human" else "I win"
-            return text + f"{winner} the game. Say new game to play again."
-        return text + self.start_text()
+            return text + f"\n{winner} the game. Say new game."
+        return text + "\n" + self.start_text()
 
 
 class LiarsPokerAgent(Agent):
-    def __init__(self) -> None:
+    def __init__(self, speaker: Speaker) -> None:
         super().__init__(instructions=INSTRUCTIONS)
+        self.speaker = speaker
         self.voice = VoiceGame()
-        self.heard: list[str] = []  # what the player said since their last accepted move
+        self.heard = ""  # the player's words that are not answered yet
+        self.last_message_id = None
 
     async def on_enter(self) -> None:
-        self.session.on("conversation_item_added", self.remember_words)
-        line = self.voice.start_text()
-        self.print_screen(line)
-        self.session.say(line, add_to_chat_ctx=False)
+        self.speak(self.voice.start_text())
 
-    def remember_words(self, event) -> None:
-        if getattr(event.item, "role", None) == "user":
-            self.heard.append(event.item.text_content or "")
+    def remember(self, words: str) -> None:
+        """Join an answer to an unfinished bid, unless the player starts a different move."""
+        if said_one_of(LIAR_SAID + NEW_GAME_SAID, words):
+            self.heard = ""
+        self.heard = f"{self.heard} {words}".strip()
 
     async def llm_node(self, chat_ctx, tools, model_settings):
-        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+        """Ask the model which tool to call, and pass on only that.
+
+        The model sees only the words it must judge now. With the older words it often
+        picked the wrong tool. Its own words are never spoken.
+        """
+        message = [item for item in chat_ctx.messages() if item.role == "user"][-1]
+        if message.id != self.last_message_id:
+            self.last_message_id = message.id
+            self.remember(message.text_content or "")
+        short_ctx = ChatContext.empty()
+        short_ctx.add_message(role="system", content=INSTRUCTIONS)
+        short_ctx.add_message(role="user", content=self.heard)
+
+        called_a_tool = False
+        async for chunk in Agent.default.llm_node(self, short_ctx, tools, model_settings):
             if getattr(chunk, "delta", None):
+                chunk.delta.content = None
                 for call in chunk.delta.tool_calls:
                     call.name = clean_tool_name(call.name)
+                    called_a_tool = True
             yield chunk
+        if not called_a_tool:
+            self.speak(self.voice.status())
+            self.heard = ""
+
+    def speak(self, line: str) -> None:
+        """Print and play a line for the player. It is kept out of the model's history."""
+        text = self.voice.for_player(line)
+        audio = self.speaker.frames(text)
+        text = text.replace("\n", " ")
+        self.print_screen(text)
+        self.session.say(text, audio=audio, add_to_chat_ctx=False)
 
     def print_screen(self, line: str) -> None:
         """Only for the human, on their own screen. Nothing here goes to the model."""
         game = self.voice.game
-        print(f"\nHeard:      {' / '.join(self.heard) or '-'}")
+        print(f"\nHeard:      {self.heard or '-'}")
         print(f"Bot says:   {line}")
         if self.voice.last_result and not game.bids[1:]:
             hands = self.voice.last_result.hands
             print(f"Last round: you had {show(hands['human'])} | bot had {show(hands['bot'])}")
-        print(f"Your cards: {show(game.hands['human'])}")
+        print(f"Your cards: {show(game.hands['human'])} | the bot has {len(game.hands['bot'])} cards")
         print(f"Last bid:   {describe(game.bids[-1]) if game.bids else '-'}", flush=True)
 
     def play(self, move) -> ToolResult | None:
-        """Make one move, speak the line, and give the same line to the model."""
+        """Make one move and speak the line. The tool result has no cards of the player."""
         if not self.heard:
             return None  # a second tool call for the same words: the player did not speak again
+        unfinished = False
         try:
             line = move()
         except ValueError as error:
-            line = str(error)  # keep the words, so the next answer can complete the bid
-            self.print_screen(line)
-        else:
-            self.print_screen(line)
-            self.heard = []
-        self.session.say(line, add_to_chat_ctx=False)
-        return ToolResult(line, reply_required=False)
+            line = str(error)
+            unfinished = isinstance(error, UnfinishedBid)
+        self.speak(line)
+        if not unfinished:
+            self.heard = ""  # an unfinished bid is kept, so the next answer can complete it
+        return ToolResult(self.voice.for_model(line), reply_required=False)
 
     @function_tool
     async def make_bid(
@@ -252,9 +364,8 @@ class LiarsPokerAgent(Agent):
             second_rank: Only for two pair (the other pair) and full house (the pair).
             suit: Only for flush and straight flush: spades, hearts, diamonds or clubs.
         """
-        heard = " ".join(self.heard[-2:])  # an answer such as "kings" may complete "a pair"
         return self.play(
-            lambda: self.voice.human_bid(read_bid(hand, rank, second_rank, suit, heard))
+            lambda: self.voice.human_bid(read_bid(hand, rank, second_rank, suit, self.heard))
         )
 
     @function_tool
@@ -272,17 +383,14 @@ class LiarsPokerAgent(Agent):
         """The player asks to start a new game."""
         return self.play(self.start_new_game)
 
-    def said_one_of(self, words: list[str]) -> bool:
-        return any(word in words for word in words_in(self.heard[-1]))
-
     def say_liar(self) -> str:
-        if not self.said_one_of(LIAR_SAID):
-            raise ValueError("I am not sure what you said. Make a bid, or say liar.")
+        if not said_one_of(LIAR_SAID, self.heard):
+            raise ValueError(self.voice.status())
         return self.voice.human_calls_liar()
 
     def start_new_game(self) -> str:
-        if not self.said_one_of(NEW_GAME_SAID):
-            raise ValueError("To start again, say new game.")
+        if not said_one_of(NEW_GAME_SAID, self.heard):
+            raise ValueError(self.voice.status())
         return self.voice.new_game()
 
 
@@ -294,6 +402,8 @@ def make_session() -> AgentSession:
             language="hi-IN",
             mode="codemix",
             vad_min_silence_ms=SILENCE_MS,
+            vad_sot_threshold=SPEECH_THRESHOLD,
+            vad_min_speech_ms=MIN_SPEECH_MS,
             keyterms=KEY_TERMS,
         ),
         llm=sarvam.LLM(model="sarvam-105b", temperature=0),
@@ -301,6 +411,9 @@ def make_session() -> AgentSession:
             model="bulbul:v4-flash",
             speaker="simran_enhi_companion",
             target_language_code="en-IN",
+            output_audio_codec="linear16",
+            speech_sample_rate=24000,
+            min_buffer_size=30,
         ),
         vad=None,  # Sarvam finds the start and end of speech
         turn_handling={
@@ -318,7 +431,11 @@ server = AgentServer()
 
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
-    await make_session().start(agent=LiarsPokerAgent(), room=ctx.room)
+    session = make_session()
+    session.tts.prewarm()  # open the connection now, so the first line starts sooner
+    speaker = Speaker(session.tts)
+    await session.start(agent=LiarsPokerAgent(speaker), room=ctx.room)
+    await speaker.prepare_common_lines()
 
 
 if __name__ == "__main__":

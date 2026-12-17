@@ -8,8 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 import agent
-from agent import LiarsPokerAgent, VoiceGame, clean_tool_name, read_bid
-from rules import Bid, Card
+from agent import LiarsPokerAgent, Speaker, VoiceGame, clean_tool_name, read_bid
+from livekit.agents.llm import ChatContext
+from play import show
+from rules import Bid, Card, make_deck
 
 J, Q, K, A = 11, 12, 13, 14
 
@@ -54,6 +56,9 @@ def test_read_bid(args, heard, bid):
 def test_counting_words_do_not_hide_the_real_rank():
     assert read_bid("two_pair", "king", "3", None, "2 pair, kings and threes") == Bid("two_pair", K, 3)
     assert read_bid("three_of_a_kind", "3", None, None, "three of a kind, threes") == Bid("three_of_a_kind", 3)
+    assert read_bid("three_of_a_kind", "3", None, None, "three threes") == Bid("three_of_a_kind", 3)
+    assert read_bid("three_of_a_kind", "ace", None, None, "3 इक्के") == Bid("three_of_a_kind", A)
+    assert read_bid("full_house", "queen", "four", None, "3 queens और 2 fours") == Bid("full_house", Q, 4)
 
 
 def test_two_pair_is_put_in_the_right_order():
@@ -87,6 +92,8 @@ def test_unclear_bid_gets_a_question(args, heard, question):
     (("two_pair", "king", "2", "null"), "2 pair, kings"),  # this 2 is not a rank
     (("three_of_a_kind", "3", "null", "null"), "three of a kind"),
     (("four_of_a_kind", "4", "null", "null"), "4 of a kind"),
+    (("three_of_a_kind", "3", "null", "null"), "मैं बोलता हूँ 3 इक्के।"),  # the real model did this
+    (("pair", "2", "null", "null"), "two kings"),
     (("flush", "ace", "null", "spades"), "ace high flush"),
 ])
 def test_a_rank_or_suit_that_the_player_did_not_say_is_refused(args, heard):
@@ -106,7 +113,7 @@ def test_spoken_bid_is_the_bid_in_the_game(monkeypatch):
     bot_will(monkeypatch, Bid("pair", K))
     voice = voice_game()
     text = voice.human_bid(Bid("pair", 9))
-    assert "You bid pair of nines. I bid pair of kings." in text
+    assert text == "You bid pair of nines. I bid pair of kings."
     assert voice.game.bids == [Bid("pair", 9), Bid("pair", K)]
 
 
@@ -124,17 +131,17 @@ def test_bot_opens_the_next_round_when_it_is_its_turn(monkeypatch):
     bot_will(monkeypatch, None, Bid("pair", J))
     voice = voice_game(starter="human")
     text = voice.human_bid(Bid("pair", K))
-    assert "true" in text and "I lose the round" in text
-    assert text.endswith("I bid pair of jacks. Your move.")
+    assert "It was true. I lose." in text
+    assert text.endswith("I bid pair of jacks.")
     assert voice.game.turn == "human"
 
 
 def test_repeat_last_bid(monkeypatch):
     bot_will(monkeypatch, Bid("pair", K))
     voice = voice_game()
-    assert "no bid" in voice.repeat_last_bid()
+    assert voice.repeat_last_bid() == "No bid yet."
     voice.human_bid(Bid("pair", 9))
-    assert voice.repeat_last_bid() == "The last bid is pair of kings."
+    assert voice.repeat_last_bid() == "Last bid: pair of kings."
 
 
 def test_game_over_and_new_game():
@@ -225,9 +232,13 @@ def test_records_are_kept_when_a_new_game_starts(monkeypatch):
 @pytest.fixture
 def liars_agent(monkeypatch):
     said = []
-    session = SimpleNamespace(say=lambda line, **_: said.append(line))
-    monkeypatch.setattr(LiarsPokerAgent, "session", session)
-    liar = LiarsPokerAgent()
+
+    def say(line, *, audio, add_to_chat_ctx):
+        assert add_to_chat_ctx is False  # the spoken line never goes to the model
+        said.append(line)
+
+    monkeypatch.setattr(LiarsPokerAgent, "session", SimpleNamespace(say=say))
+    liar = LiarsPokerAgent(Speaker(tts=None))
     liar.voice = voice_game()
     liar.said = said
     return liar
@@ -236,16 +247,15 @@ def liars_agent(monkeypatch):
 def test_liar_tool_gives_the_model_only_the_old_cards(liars_agent):
     liars_agent.voice = voice_game(starter="bot")
     liars_agent.voice.game.make_bid("bot", Bid("pair", 9))
-    liars_agent.heard = ["liar"]
+    liars_agent.heard = "liar"
     result = asyncio.run(liars_agent.call_liar(None))
     assert cards_named_in(result.output) == {("king", "hearts"), ("seven", "clubs"), ("two", "spades")}
     assert result.reply_required is False  # the model must not add its own words
-    assert liars_agent.said == [result.output]
 
 
 def test_second_tool_call_for_the_same_words_is_ignored(liars_agent, monkeypatch):
     bot_will(monkeypatch, Bid("pair", K))
-    liars_agent.heard = ["pair of nines"]
+    liars_agent.heard = "pair of nines"
     asyncio.run(liars_agent.make_bid(None, "pair", "nine"))
     assert asyncio.run(liars_agent.call_liar(None)) is None
     assert liars_agent.voice.game.bids == [Bid("pair", 9), Bid("pair", K)]
@@ -253,20 +263,20 @@ def test_second_tool_call_for_the_same_words_is_ignored(liars_agent, monkeypatch
 
 def test_an_answer_completes_the_bid(liars_agent, monkeypatch):
     bot_will(monkeypatch, Bid("pair", A))
-    liars_agent.heard = ["एक pair"]
+    liars_agent.heard = "एक pair"
     result = asyncio.run(liars_agent.make_bid(None, "pair", "null"))
     assert "Which rank" in result.output
-    liars_agent.heard.append("Kings.")
+    liars_agent.remember("Kings.")
     asyncio.run(liars_agent.make_bid(None, "pair", "king"))
     assert liars_agent.voice.game.bids[0] == Bid("pair", K)
 
 
 def test_new_game_starts_only_when_the_player_asks(liars_agent):
     old_game = liars_agent.voice.game
-    liars_agent.heard = ["Four of a kind, aces."]  # the real model called new_game here
+    liars_agent.heard = "Four of a kind, aces."  # the real model called new_game here
     asyncio.run(liars_agent.new_game(None))
     assert liars_agent.voice.game is old_game
-    liars_agent.heard = ["New game शुरू करो।"]
+    liars_agent.heard = "New game शुरू करो।"
     asyncio.run(liars_agent.new_game(None))
     assert liars_agent.voice.game is not old_game
 
@@ -283,8 +293,239 @@ def test_new_game_starts_only_when_the_player_asks(liars_agent):
 def test_liar_is_called_only_when_the_player_says_so(liars_agent, words, calls):
     liars_agent.voice = voice_game(starter="bot")
     liars_agent.voice.game.make_bid("bot", Bid("pair", 9))
-    liars_agent.heard = [words]
+    liars_agent.heard = words
     result = asyncio.run(liars_agent.call_liar(None))
     assert (liars_agent.voice.last_result is not None) is calls
     if not calls:
-        assert "say liar" in result.output
+        assert result.output == "Your turn. Last bid: pair of nines."
+
+
+# --- the player hears their own cards, but the model and the bot never get them ---
+
+
+def test_round_starts_with_my_cards_and_whose_bid_it_is(liars_agent):
+    liars_agent.speak(liars_agent.voice.start_text())
+    assert liars_agent.said == [
+        "Round 1. Your cards: king of spades, nine of hearts, four of diamonds. Your bid."
+    ]
+
+
+def test_rounds_are_counted_and_start_again_in_a_new_game(monkeypatch):
+    bot_will(monkeypatch, None, Bid("pair", J))
+    voice = voice_game(starter="human")
+    assert "Round 1." in voice.start_text()
+    assert "Round 2." in voice.human_bid(Bid("pair", K))
+    monkeypatch.setattr(agent, "choose_move", lambda *_: (Bid("pair", J), None))
+    assert "Round 1." in voice.new_game()
+
+
+def card_names(cards):
+    return set(show(cards).split(", "))
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_my_cards_never_reach_the_model_or_the_bot(liars_agent, monkeypatch, seed):
+    """Play a whole game and look at everything that the model and the bot are given."""
+    random.seed(seed)
+    voice = liars_agent.voice = VoiceGame()
+    real_choose_move = agent.choose_move
+
+    def watched_choose_move(*args):
+        my_cards, human_count, bids = args  # exactly three things, and no game object
+        assert my_cards == voice.game.hands["bot"]
+        assert human_count == len(voice.game.hands["human"])
+        assert all(isinstance(bid, Bid) for bid in bids)
+        return real_choose_move(*args)
+
+    monkeypatch.setattr(agent, "choose_move", watched_choose_move)
+    liars_agent.speak(voice.start_text())
+    rounds_seen = 0
+    while voice.game.winner is None:
+        if random.random() < 0.5 and voice.game.bids:
+            liars_agent.heard = "liar"
+            result = asyncio.run(liars_agent.call_liar(None))
+        else:
+            liars_agent.heard = "four aces"
+            result = asyncio.run(liars_agent.make_bid(None, "four_of_a_kind", "ace"))
+        # The model may be told only the bot's old cards, and only after a reveal.
+        told = {f"{rank} of {suit}" for rank, suit in cards_named_in(result.output)}
+        revealed = card_names(voice.last_result.hands["bot"]) if voice.last_result else set()
+        assert told <= revealed
+        if voice.game.winner is None and "Round" in result.output:
+            rounds_seen += 1
+            assert "Your cards" not in result.output
+            assert f"Your cards: {show(voice.game.hands['human'])}." in liars_agent.said[-1]
+    assert rounds_seen >= 2
+
+
+def test_instructions_name_no_card(liars_agent):
+    for card in make_deck():
+        assert show([card]) not in liars_agent.instructions
+
+
+# --- when the player says something that is not a move ---
+
+
+def run_llm_node(liars_agent, monkeypatch, *chunks, words="Yes."):
+    """Run the model step with fixed model output. Returns what is passed on."""
+
+    async def fake_model(*_):
+        for chunk in chunks:
+            yield chunk
+
+    async def collect():
+        chat_ctx = ChatContext()
+        chat_ctx.add_message(role="user", content=words)
+        return [chunk async for chunk in liars_agent.llm_node(chat_ctx, [], None)]
+
+    monkeypatch.setattr(agent.Agent.default, "llm_node", fake_model)
+    return asyncio.run(collect())
+
+
+def model_chunk(text=None, tool=None):
+    calls = [SimpleNamespace(name=tool)] if tool else []
+    return SimpleNamespace(delta=SimpleNamespace(content=text, tool_calls=calls))
+
+
+@pytest.mark.parametrize("bids, winner, line", [
+    ([], None, "Your turn. No bid yet."),
+    ([Bid("pair", 9)], None, "Your turn. Last bid: pair of nines."),
+    ([Bid("pair", 9)], "bot", "Game over. Say new game."),
+])
+def test_words_that_are_not_a_move_get_one_fixed_line(liars_agent, monkeypatch, bids, winner, line):
+    liars_agent.voice.game.bids = bids
+    liars_agent.voice.game.winner = winner
+    passed_on = run_llm_node(liars_agent, monkeypatch, model_chunk("I think "), model_chunk("yes!"))
+    assert [chunk.delta.content for chunk in passed_on] == [None, None]  # never the model's words
+    assert liars_agent.said == [line]
+
+
+def test_tool_call_is_passed_on_without_the_fixed_line(liars_agent, monkeypatch):
+    chunk = model_chunk("The player wants to call.", tool="call_liar</arg_value>")
+    passed_on = run_llm_node(liars_agent, monkeypatch, chunk)
+    assert passed_on[0].delta.tool_calls[0].name == "call_liar"
+    assert passed_on[0].delta.content is None
+    assert liars_agent.said == []
+
+
+# --- the model sees only the words it must judge now ---
+
+
+def words_sent_to_the_model(liars_agent, monkeypatch, *player_said):
+    """Each item is one thing the player said. The model calls no tool."""
+    sent = []
+
+    async def fake_model(_, chat_ctx, *__):
+        sent.append([(m.role, m.text_content) for m in chat_ctx.messages()])
+        yield model_chunk("ok")
+
+    async def talk():
+        chat_ctx = ChatContext()
+        for words in player_said:
+            chat_ctx.add_message(role="user", content=words)
+            async for _ in liars_agent.llm_node(chat_ctx, [], None):
+                pass
+
+    monkeypatch.setattr(agent.Agent.default, "llm_node", fake_model)
+    asyncio.run(talk())
+    return sent
+
+
+def test_old_words_are_not_sent_again(liars_agent, monkeypatch):
+    sent = words_sent_to_the_model(liars_agent, monkeypatch, "Yes.", "pair of nines")
+    assert sent[1] == [("system", agent.INSTRUCTIONS), ("user", "pair of nines")]
+
+
+def test_answer_is_joined_to_the_unfinished_bid(liars_agent, monkeypatch):
+    liars_agent.heard = "एक pair"
+    asyncio.run(liars_agent.make_bid(None, "pair", "null"))  # the bot asks: Which rank?
+    sent = words_sent_to_the_model(liars_agent, monkeypatch, "Kings.")
+    assert sent[0][1] == ("user", "एक pair Kings.")
+
+
+@pytest.mark.parametrize("words", ["liar", "new game"])
+def test_a_new_move_drops_the_unfinished_bid(liars_agent, monkeypatch, words):
+    liars_agent.heard = "एक pair"
+    asyncio.run(liars_agent.make_bid(None, "pair", "null"))
+    sent = words_sent_to_the_model(liars_agent, monkeypatch, words)
+    assert sent[0][1] == ("user", words)
+
+
+def test_refused_bid_is_forgotten(liars_agent):
+    liars_agent.voice = voice_game(starter="bot")
+    liars_agent.voice.game.make_bid("bot", Bid("pair", K))
+    liars_agent.heard = "pair of nines"
+    result = asyncio.run(liars_agent.make_bid(None, "pair", "nine"))
+    assert "not higher" in result.output
+    assert liars_agent.heard == ""
+
+
+# --- the audio of a line ---
+
+
+class FakeStream:
+    """Stands in for the Sarvam text to speech stream."""
+
+    def __init__(self, log):
+        self.log = log
+
+    def push_text(self, text):
+        self.text = text
+
+    def end_input(self):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        pass
+
+    async def __aiter__(self):
+        for part in (1, 2, 3):
+            self.log.append(f"made {part}")
+            yield SimpleNamespace(frame=f"{self.text} {part}")
+
+
+def test_whole_line_is_made_before_it_plays_and_is_made_only_once():
+    log = []
+    speaker = Speaker(SimpleNamespace(stream=lambda: FakeStream(log)))
+
+    async def play():
+        async for frame in speaker.frames("Hello."):
+            log.append(f"played {frame}")
+
+    asyncio.run(play())
+    assert log == ["made 1", "made 2", "made 3", "played Hello. 1", "played Hello. 2", "played Hello. 3"]
+    log.clear()
+    asyncio.run(play())
+    assert log == ["played Hello. 1", "played Hello. 2", "played Hello. 3"]
+
+
+def test_every_line_is_started_at_once_and_played_in_order():
+    """The second line is made while the first one plays, so nobody waits for it."""
+    log = []
+
+    class SlowStream(FakeStream):
+        async def __aiter__(self):
+            log.append(f"started {self.text}")
+            await asyncio.sleep(0.02 if self.text == "One." else 0)
+            yield SimpleNamespace(frame=self.text)
+
+    async def play():
+        speaker = Speaker(SimpleNamespace(stream=lambda: SlowStream(log)))
+        return [frame async for frame in speaker.frames("One.\nTwo.")]
+
+    assert asyncio.run(play()) == ["One.", "Two."]
+    assert log == ["started One.", "started Two."]
+
+
+def test_bid_result_and_new_round_are_three_lines(monkeypatch):
+    bot_will(monkeypatch, None, Bid("pair", J))
+    voice = voice_game(starter="human")
+    lines = voice.human_bid(Bid("pair", A)).split("\n")
+    assert lines == [
+        "You bid pair of aces. Liar!",
+        "I had king of hearts, seven of clubs, two of spades. It was false. You lose.",
+        "Round 1. {my cards}I bid pair of jacks.",
+    ]

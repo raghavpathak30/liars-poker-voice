@@ -41,7 +41,7 @@ def parse_bid(text: str) -> Bid:
 
 
 def show(cards: list[Card]) -> str:
-    cards = sorted(cards, key=lambda card: card.rank)
+    cards = sorted(cards, key=lambda card: card.rank, reverse=True)
     return ", ".join(f"{RANK_NAMES[card.rank]} of {card.suit}" for card in cards)
 
 
