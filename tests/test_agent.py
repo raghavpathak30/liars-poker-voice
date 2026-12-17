@@ -710,11 +710,72 @@ def test_x_high_is_played_once_after_the_wait(waiting, monkeypatch):
     assert waiting.heard == ""
 
 
-@pytest.mark.parametrize("words", ["ace high, spades flush", "straight, nine high", "high card king", "pair of kings"])
+@pytest.mark.parametrize("words", ["ace high, spades flush", "nine high straight", "high card king", "pair of kings"])
 def test_other_complete_bids_do_not_wait(liars_agent, monkeypatch, words):
     bot_will(monkeypatch, Bid("straight_flush", A, suit="clubs"))
     hear(liars_agent, words)
     assert len(liars_agent.voice.game.bids) == 2
+
+
+def test_okay_then_ace_high_and_hearts_flush_become_one_bid(waiting, monkeypatch):
+    """This went wrong in the first real game: the model read "Okay then ace high" at once."""
+    bot_will(monkeypatch, None, Bid("pair", J))
+
+    async def talk():
+        assert await waiting.turn("Okay then ace high.") is True  # not for code, so the model reads it
+        await waiting.make_bid(None, "high_card", "ace")
+        assert waiting.said == []  # it waits
+        await asyncio.sleep(0.05)
+        assert await waiting.turn("hearts flush.") is True
+        await waiting.make_bid(None, "flush", "ace", None, "hearts")
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert len(waiting.said) == 1
+    assert waiting.said[0].startswith("You bid ace high, hearts flush.")
+
+
+def test_okay_then_ace_high_is_played_once_if_nothing_follows(waiting, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", K))
+
+    async def talk():
+        await waiting.turn("Okay then ace high.")
+        await waiting.make_bid(None, "high_card", "ace")
+        await waiting.repeat_last_bid(None)  # a second tool call for the same words is ignored
+        await asyncio.sleep(0.4)
+
+    asyncio.run(talk())
+    assert waiting.said == ["You bid ace high. I bid pair of kings."]
+
+
+def test_x_high_waits_even_if_the_model_calls_no_tool(waiting, monkeypatch):
+    async def no_tool(*_):
+        yield model_chunk("ok")
+
+    monkeypatch.setattr(agent.Agent.default, "llm_node", no_tool)
+
+    async def talk():
+        await waiting.turn("Okay then ace high.")
+        async for _ in waiting.llm_node(ChatContext(), [], None):
+            pass
+        assert waiting.said == []
+        assert waiting.heard == "Okay then ace high."  # kept for "hearts flush"
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert waiting.said == ["Your turn. No bid yet."]
+    assert waiting.heard == ""
+
+
+@pytest.mark.parametrize("words", ["straight, nine high", "spades flush, ace high", "S हाय", "मैं ace high बोलता हूँ"])
+def test_every_bid_that_ends_in_x_high_waits(waiting, words):
+    async def talk():
+        await waiting.turn(words)
+        assert waiting.said == []
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert len(waiting.said) == 1 and waiting.said[0].startswith("You bid")
 
 
 def test_liar_drops_a_waiting_x_high(waiting):

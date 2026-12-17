@@ -306,11 +306,16 @@ def read_bid(
     return build_bid(hand, model_ranks, [said_suit] if said_suit else [])
 
 
-def is_only_x_high(heard: str) -> bool:
-    """Is this only "ace high"? That is a whole bid, but "spades flush" may still come."""
-    hands, ranks, _, all_known = parts_said(heard)
-    one_high_card = hands == ["high_card"] and len(ranks) == 1
-    return all_known and one_high_card and "card" not in words_in(heard)
+def ends_in_x_high(heard: str) -> bool:
+    words = words_in(heard)
+    ranks = [name for names in RANK_SAID.values() for name in names]
+    return len(words) > 1 and words[-1] in HIGH_SAID and words[-2] in ranks
+
+
+def flush_may_follow(bid: Bid, heard: str) -> bool:
+    """Is this a whole bid such as "ace high", where "spades flush" may still come?"""
+    only_x_high = bid.hand == "high_card" and "card" not in words_in(heard)  # not "high card ace"
+    return only_x_high or ends_in_x_high(heard)
 
 
 def is_clear_liar(heard: str) -> bool:
@@ -573,10 +578,8 @@ class LiarsPokerAgent(Agent):
         self.log.words(new_message.metrics.get("stopped_speaking_at", time.time()))
         if is_clear_liar(self.heard):
             self.play(self.say_liar)
-        elif is_only_x_high(self.heard):
-            self.wait_then(self.play_heard_bid)
         elif parts_said(self.heard)[-1]:
-            self.play_heard_bid()
+            self.play_bid(lambda: read_words(self.heard))
         else:
             return
         raise StopResponse()
@@ -584,9 +587,18 @@ class LiarsPokerAgent(Agent):
     def stop_waiting(self) -> None:
         if self.waiting:
             self.waiting.cancel()
+            self.waiting = None
 
-    def play_heard_bid(self) -> None:
-        self.play(lambda: self.bid(read_words(self.heard)))
+    def play_bid(self, read) -> ToolResult | None:
+        """Play the bid that `read` finds. "Ace high" waits first, because "flush" may follow."""
+        try:
+            wait = flush_may_follow(read(), self.heard)
+        except ValueError:
+            wait = False  # play() asks the question
+        if not wait:
+            return self.play(lambda: self.bid(read()))
+        self.wait_then(lambda: self.play(lambda: self.bid(read())))
+        return ToolResult("Waiting for more words.", reply_required=False)
 
     def ask_later(self, question: str) -> None:
         self.wait_then(lambda: self.speak(question))
@@ -603,6 +615,7 @@ class LiarsPokerAgent(Agent):
             await asyncio.sleep(0.05)
             quiet = 0.0 if self.session.user_state == "speaking" else quiet + 0.05
         self.log.waited(time.time() - started)
+        self.waiting = None
         action()
 
     async def llm_node(self, chat_ctx, tools, model_settings):
@@ -625,9 +638,14 @@ class LiarsPokerAgent(Agent):
                     called_a_tool = True
             yield chunk
         self.log.model(time.time() - started)
-        if not called_a_tool:
-            self.speak(self.voice.status())
-            self.forget_words()
+        if not called_a_tool and ends_in_x_high(self.heard):
+            self.wait_then(self.say_status)
+        elif not called_a_tool:
+            self.say_status()
+
+    def say_status(self) -> None:
+        self.speak(self.voice.status())
+        self.forget_words()
 
     def speak(self, text: str) -> None:
         """Print and play a text for the player. It is kept out of the model's history."""
@@ -652,7 +670,7 @@ class LiarsPokerAgent(Agent):
 
     def play(self, move) -> ToolResult | None:
         """Make one move and speak the line. The tool result has no cards of the player."""
-        if not self.heard:
+        if not self.heard or self.waiting:
             return None  # a second tool call for the same words: the player did not speak again
         try:
             line = move()
@@ -682,9 +700,7 @@ class LiarsPokerAgent(Agent):
             second_rank: Only for two pair (the other pair) and full house (the pair).
             suit: Only for flush and straight flush: spades, hearts, diamonds or clubs.
         """
-        return self.play(
-            lambda: self.bid(read_bid(hand, rank, second_rank, suit, self.heard))
-        )
+        return self.play_bid(lambda: read_bid(hand, rank, second_rank, suit, self.heard))
 
     @function_tool
     async def call_liar(self, ctx: RunContext):
