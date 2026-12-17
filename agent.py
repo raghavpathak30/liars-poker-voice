@@ -10,7 +10,6 @@ import atexit
 import hashlib
 import json
 import logging
-import os
 import re
 import signal
 import time
@@ -386,7 +385,7 @@ def is_out_of_credits(error) -> bool:
 
 
 def stop_program() -> None:
-    os.kill(os.getpid(), signal.SIGINT)  # the same as Ctrl+C, so the console closes cleanly
+    signal.raise_signal(signal.SIGINT)  # the same as Ctrl+C. os.kill would be a hard stop on Windows
 
 
 new_errors: list[str] = []  # errors since the last screen. The next screen shows them once more

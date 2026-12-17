@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 from types import SimpleNamespace
 
@@ -1025,7 +1026,7 @@ def logged(liars_agent):
     """Close the log, as at the end of a session, and read it."""
     liars_agent.log.close()
     path = liars_agent.log.path
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
 @pytest.mark.parametrize("words, understood", [
@@ -1337,9 +1338,9 @@ def test_livekit_logs_go_to_the_file_and_not_to_the_screen(debug_log, capsys):
     agent.AgentsConsole.get_instance().print("Starting console mode")
     out, err = capsys.readouterr()
     assert out == err == ""
-    assert "a warning from LiveKit" in debug_log.read_text()
-    assert "\033" not in debug_log.read_text()  # no colour codes, so the file is easy to read
-    assert "Starting console mode" in debug_log.read_text()
+    assert "a warning from LiveKit" in debug_log.read_text(encoding="utf-8")
+    assert "\033" not in debug_log.read_text(encoding="utf-8")  # no colour codes, so the file is easy to read
+    assert "Starting console mode" in debug_log.read_text(encoding="utf-8")
 
 
 def test_logged_error_is_one_line_on_the_screen_and_whole_in_the_file(debug_log, capsys):
@@ -1349,7 +1350,7 @@ def test_logged_error_is_one_line_on_the_screen_and_whole_in_the_file(debug_log,
         logging.getLogger("livekit.agents").exception("failed to say text")
         logging.getLogger("livekit.agents").exception("failed to say text")  # LiveKit often does this
     assert capsys.readouterr().out == "Error: failed to say text (RuntimeError)\n"
-    assert "a long story" in debug_log.read_text()
+    assert "a long story" in debug_log.read_text(encoding="utf-8")
 
 
 # --- state.json, for the web page ---
@@ -1549,10 +1550,38 @@ def test_page_never_reads_half_a_file(tmp_path, monkeypatch):
     seen = []
     real_replace = os.replace
     monkeypatch.setattr(os, "replace", lambda new, old: (
-        seen.append((json.loads(open(old).read()), json.loads(open(new).read()))), real_replace(new, old)))
+        seen.append((json.loads(old.read_text(encoding="utf-8")), json.loads(new.read_text(encoding="utf-8")))), real_replace(new, old)))
     write_state(path, {"turn": "bot"})
     assert seen == [({"turn": "human"}, {"turn": "bot"})]
     assert [file.name for file in tmp_path.iterdir()] == ["state.json"]
+
+
+@pytest.mark.parametrize("refusals, turn", [(3, "bot"), (1000, "human")])
+def test_refused_rename_is_tried_again_and_then_skipped(tmp_path, monkeypatch, refusals, turn):
+    """Windows refuses the rename while web.py reads the file. That must not stop the game."""
+    path = tmp_path / "state.json"
+    write_state(path, {"turn": "human"})
+    tries, waits = [], []
+    real_replace = os.replace
+
+    def replace(new, old):
+        tries.append(1)
+        if len(tries) <= refusals:
+            raise PermissionError
+        real_replace(new, old)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr("page_state.time.sleep", waits.append)
+    write_state(path, {"turn": "bot"})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"turn": turn}
+    assert len(waits) == min(refusals, 20) and sum(waits) <= 1.001
+
+
+def test_stop_program_from_another_thread_is_like_ctrl_c():
+    """The console runs the agent in its own thread."""
+    with pytest.raises(KeyboardInterrupt):
+        threading.Thread(target=agent.stop_program).start()
+        time.sleep(2)
 
 
 @pytest.mark.parametrize("seed", range(30))

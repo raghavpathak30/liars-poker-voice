@@ -17,7 +17,7 @@ def log(tmp_path):
 
 
 def lines(log):
-    return [json.loads(line) for line in log.path.read_text().splitlines()] if log.path.exists() else []
+    return [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()] if log.path.exists() else []
 
 
 def state(old, new, at):

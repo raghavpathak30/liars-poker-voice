@@ -13,7 +13,7 @@ import web
 def site(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "FOLDER", tmp_path)
     for name in ("index.html", "state.json", "state.json.tmp", ".env", "agent.py", "turns.jsonl"):
-        (tmp_path / name).write_text(f"this is {name}")
+        (tmp_path / name).write_text(f"this is {name}", encoding="utf-8")
     server = web.make_server(port=0)  # any free port
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server

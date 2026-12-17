@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from pathlib import Path
 
 from game import Game, RoundResult
@@ -47,7 +48,15 @@ def make_state(
 
 
 def write_state(path: Path, state: dict) -> None:
-    """Write a temporary file and rename it, so the page never reads half a file."""
+    """Write a temporary file and rename it, so the page never reads half a file.
+
+    Windows refuses the rename while web.py reads the old file. Then try again for up to
+    1 second, and after that skip this write. The game must go on.
+    """
     unfinished = path.with_name(path.name + ".tmp")
     unfinished.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    os.replace(unfinished, path)
+    for _ in range(20):
+        try:
+            return os.replace(unfinished, path)
+        except PermissionError:
+            time.sleep(0.05)

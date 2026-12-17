@@ -4,21 +4,164 @@ One human plays Liar's Poker against one bot by talking, in Hindi, English or a 
 You talk in the LiveKit console, and a web page shows the game. You can also play in the
 terminal by typing, but without the page and the tell report.
 
-## Run
+## Set up and play
 
-    uv run --env-file .env python agent.py console    # play by voice
-    uv run python web.py                              # show the game at http://127.0.0.1:8000
+You need a microphone, headphones, and the file `audio_cache.tar.gz`, which Raghav sends
+you. On Windows, go to the "Windows" part below. These steps are for Linux and macOS. They
+were tested only on Linux. You also need git.
+
+1. Install uv. It also installs the right Python for you.
+
+       curl -LsSf https://astral.sh/uv/install.sh | sh
+
+   Then close the terminal and open a new one. On Linux, also install PortAudio, for the
+   microphone. On Ubuntu and Debian: `sudo apt install libportaudio2`.
+
+2. Clone the code and go into its folder. Use the address of the GitHub page that Raghav
+   sent you. Do all the next steps in this folder.
+
+       git clone ADDRESS liars-poker-voice
+       cd liars-poker-voice
+
+3. Get your own Sarvam key. Sign up at https://dashboard.sarvam.ai and create an API key.
+   Copy it at once, because it is shown only one time. A key is free to make, but playing
+   uses the credits of your Sarvam account.
+
+4. Make a file named `.env` in this folder, with this one line and your own key:
+
+       SARVAM_API_KEY=your-key-here
+
+   Do not share this file. Git ignores it. You do not need a LiveKit account.
+
+5. Unpack the saved audio. Change the path if the file is not in Downloads.
+
+       tar -xzf ~/Downloads/audio_cache.tar.gz
+
+   Check it. This is free, and the first time it also downloads the packages:
+
+       uv run --env-file .env python make_audio.py
+
+   It must say `To make: 0 lines`.
+
+6. Put on headphones, so that the bot does not hear itself. Start the game, and allow the
+   microphone if the computer asks:
+
+       uv run --env-file .env python agent.py console
+
+7. Open a second terminal in the same folder and start the page:
+
+       uv run --env-file .env python web.py
+
+8. Open http://127.0.0.1:8000 in a browser. Talk when the page says "Your turn".
+   Ctrl+C stops each program.
+
+If the game stops or stays silent, look at the end of `debug.log`. The words
+`invalid_subscription_key` mean that the key in `.env` is wrong.
+
+## Windows
+
+**Windows has not been tested yet.** These steps are for Windows 11 on an Intel or AMD
+computer. Some packages have no version for ARM computers (Snapdragon). You do not need git.
+Type the commands in PowerShell: open the Start menu, type `PowerShell` and press Enter.
+
+1. Install uv. It also installs the right Python for you.
+
+       powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+   Then close PowerShell and open it again.
+
+2. Open the GitHub page that Raghav sent you. Click "Code", then "Download ZIP". Unpack the
+   ZIP and go into the new folder. If your ZIP has another name, change the name in both lines.
+
+       Expand-Archive "$HOME\Downloads\liars-poker-voice-master.zip" "$HOME"
+       cd "$HOME\liars-poker-voice-master"
+
+   Do all the next steps in this folder.
+
+3. Get your own Sarvam key. Sign up at https://dashboard.sarvam.ai and create an API key.
+   Copy it at once, because it is shown only one time. A key is free to make, but playing
+   uses the credits of your Sarvam account.
+
+4. Make the file `.env`. Put your own key in place of `your-key-here`:
+
+       Set-Content .env "SARVAM_API_KEY=your-key-here", "PYTHONUTF8=1" -Encoding ascii
+
+   The second line lets Python show Hindi. Look at the file with
+   `Get-Content .env`. It must have two lines. Do not share this file.
+
+5. Unpack the saved audio into this folder. Change the path if the file is not in Downloads.
+
+       tar -xzf "$HOME\Downloads\audio_cache.tar.gz"
+
+   Check it. This is free, and the first time it also downloads the packages:
+
+       uv run --env-file .env python make_audio.py
+
+   It must say `To make: 0 lines`.
+
+6. Allow the microphone. Open Settings, "Privacy & security", "Microphone". Turn on
+   "Microphone access" and "Let desktop apps access your microphone". Then put on
+   headphones, so that the bot does not hear itself.
+
+7. Start the game:
+
+       uv run --env-file .env python agent.py console
+
+8. Open a second PowerShell window. Go to the same folder and start the page:
+
+       cd "$HOME\liars-poker-voice-master"
+       uv run --env-file .env python web.py
+
+9. Open http://127.0.0.1:8000 in a browser. Talk when the page says "Your turn".
+   Ctrl+C stops each program. If the game does not stop, press Ctrl+C again.
+
+If the game stops or stays silent, look at the end of the log. The words
+`invalid_subscription_key` mean that the key in `.env` is wrong.
+
+    Get-Content debug.log -Tail 30 -Encoding utf8
+
+## How to say each bid
+
+Each bid must be higher than the last one. This list goes from low to high. For the same
+hand, the higher rank wins.
+
+| Hand | Say | Meaning |
+|---|---|---|
+| High card | "high card, ace" | the highest card is an ace |
+| Pair | "pair of nines" | |
+| Two pair | "two pair, nines and sevens" | |
+| Three of a kind | "three of a kind, aces" | |
+| Straight | "ten high straight" | 6, 7, 8, 9, 10 |
+| Flush | "king high hearts flush" | five hearts, the highest is the king |
+| Full house | "full house, kings and fours" | three kings and two fours |
+| Four of a kind | "four of a kind, sixes" | |
+| Straight flush | "nine high clubs straight flush" | 5, 6, 7, 8, 9 of clubs |
+
+**For ace high, say "high card, ace", not "ace high".** "Ace" and "jack" are often misheard.
+For jack high, say "high card, jack".
+
+Say the whole bid without a long stop. If a part is missing, the bot asks for it, for
+example "Which rank?". If the bot says "Please say the whole bid again.", start from the
+beginning.
+
+You can also say:
+
+- "liar": you do not believe the last bid
+- "what are my cards?"
+- "what was the last bid?"
+- "new game"
+
+## Other commands
+
     uv run python play.py                             # play by typing
     uv run pytest                                     # run all the tests
     uv run --env-file .env python make_audio.py       # count what is missing from the saved audio
 
-For a voice game, run `agent.py` and `web.py` in two terminals. `web.py` gives out only
-the page and `state.json`, and only to this computer. While the bot talks, the page keeps
-the old picture. The agent writes the new one to `state.json` when the bot is done. It never
-has the bot's cards before they are shown.
+## How it works
 
-Voice needs a `.env` file with `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`
-and `SARVAM_API_KEY`. Use headphones, so that the bot does not hear itself.
+`web.py` gives out only the page and `state.json`, and only to this computer. While the bot
+talks, the page keeps the old picture. The agent writes the new one to `state.json` when the
+bot is done. It never has the bot's cards before they are shown.
 
 Every spoken line is saved in `audio_cache/` and used again, except the line with your
 cards. `make_audio.py --make` makes all 388 bids the bot can say. It uses Sarvam credits.
