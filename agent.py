@@ -14,6 +14,7 @@ from livekit.agents import (
     APIError,
     JobContext,
     RunContext,
+    StopResponse,
     cli,
     function_tool,
 )
@@ -26,7 +27,8 @@ from play import show
 from report import BidRecord
 from rules import HANDS, SUITS, Bid, describe
 
-MIN_DELAY = 0.6  # seconds to wait after the player stops, because people pause in a bid
+MIN_DELAY = 0.2  # seconds to wait after Sarvam says "the player stopped"
+EXTRA_WAIT = 1.0  # more seconds to wait if the bid is not finished, such as "pair of..."
 SILENCE_MS = 400  # silence that Sarvam needs before it says "the player stopped"
 SPEECH_THRESHOLD = 0.6  # how sure Sarvam must be that a sound is speech, from 0 to 1
 MIN_SPEECH_MS = 120  # shorter sounds are ignored. "liar" and "झूठ" still work
@@ -54,6 +56,7 @@ COMMON_LINES = [
     "Which rank?",
     "Which suit?",
     "Which two ranks?",
+    "And the second rank?",
     "That bid is not higher than the last one.",
     "There is no bid to call yet.",
     "The game is over.",
@@ -82,6 +85,21 @@ SUIT_SAID = {
     "clubs": ["club", "क्लब", "चिड़ी", "चिड़िया"],
 }
 
+# The words for each hand. Longer names come first, so "two pair" is not read as "pair".
+HAND_SAID = [
+    ("straight_flush", "straight flush"),
+    ("four_of_a_kind", "(four|4|चार) (of )?(a )?kind"),
+    ("three_of_a_kind", "(three|3|तीन) (of )?(a )?kind"),
+    ("full_house", "full house"),
+    ("two_pair", "(two|2|दो) (pair|जोड़ा|जोड़े|जोड़ी)"),
+    ("pair", "(pair|जोड़ा|जोड़े|जोड़ी)"),
+    ("straight", "straight"),
+    ("flush", "flush"),
+    ("high_card", "high card"),
+]
+# Small words that may stand around a bid and change nothing. ("is" becomes "i" in words_in.)
+SMALL_WORDS = ["a", "an", "the", "of", "and", "with", "i", "my", "bid", "say", "one", "1", "um", "uh",
+               "एक", "और", "का", "की", "के", "है", "मैं", "मेरा", "मेरी", "बोलता", "बोलती", "हूँ", "हूं"]
 
 # The model sometimes picks the wrong tool. It once called new_game, and once call_liar, when
 # the player made a bid. Both cost the player a lot, so one of these words must be said.
@@ -122,6 +140,58 @@ def find_said(value: str | None, table: dict, said: list[str]):
     return None
 
 
+def parts_said(text: str) -> tuple[list[str], list[int], list[str]] | None:
+    """The hands, ranks and suits in the player's words. None if there is any word code does not know."""
+    said = " ".join(words_in(text))
+    hands = []
+    for hand, names in HAND_SAID:
+        said, found = re.subn(rf"(?<!\S){names}(?!\S)", "|", said)  # "|" marks where the hand was
+        if found:
+            hands.append(hand)
+
+    words = said.split()
+    if len(drop_counts(words)) < len(words):
+        return None  # "three queens": left to the model
+    ranks, suits, high = [], [], False
+    for word in words:
+        rank = next((rank for rank, names in RANK_SAID.items() if word in names), None)
+        suit = next((suit for suit, names in SUIT_SAID.items() if word in names), None)
+        if rank and rank not in ranks:
+            ranks.append(rank)
+        elif suit and suit not in suits:
+            suits.append(suit)
+        elif word == "high" or (word == "hi" and ranks):
+            high = True
+        elif not (rank or suit or word == "|" or word in SMALL_WORDS):
+            return None
+    # "high" also belongs to a straight or a flush. With a suit, the word "flush" is still to come.
+    if high and not suits and not {"straight", "flush", "straight_flush"} & set(hands):
+        hands.append("high_card")
+    return hands, ranks, suits
+
+
+def question_for(hand: str | None, ranks: list, suits: list) -> str | None:
+    """The question about the first part that is missing, or None if the bid is complete."""
+    if hand is None:
+        return "Which hand?"
+    if not ranks:
+        return "Which two ranks?" if hand in ("two_pair", "full_house") else "Which rank?"
+    if hand in ("two_pair", "full_house") and len(ranks) == 1:
+        return "And the second rank?"
+    if hand in ("flush", "straight_flush") and not suits:
+        return "Which suit?"
+    return None
+
+
+def missing_part(text: str) -> str | None:
+    """The question to ask if these words are the start of a bid. None for all other words."""
+    parts = parts_said(text) if text.strip() else None
+    if parts is None or len(parts[0]) > 1:
+        return None
+    hands, ranks, suits = parts
+    return question_for(hands[0] if hands else None, ranks, suits)
+
+
 class UnfinishedBid(ValueError):
     """A part of the bid is missing. The message is the question to ask."""
 
@@ -137,17 +207,17 @@ def read_bid(
     second = find_said(second_rank, RANK_SAID, said)
     said_suit = find_said(suit, SUIT_SAID, said)
 
-    if hand in ("two_pair", "full_house"):
-        if first is None or second is None or first == second:
-            raise UnfinishedBid("Which two ranks?")
-        if hand == "two_pair":
-            return Bid(hand, max(first, second), min(first, second))
+    ranks = [rank for rank in (first, second) if rank]
+    if first == second:
+        ranks = ranks[:1]
+    question = question_for(hand, ranks, [said_suit] if said_suit else [])
+    if question:
+        raise UnfinishedBid(question)
+    if hand == "two_pair":
+        return Bid(hand, max(ranks), min(ranks))
+    if hand == "full_house":
         return Bid(hand, first, second)
-    if first is None:
-        raise UnfinishedBid("Which rank?")
     if hand in ("flush", "straight_flush"):
-        if said_suit is None:
-            raise UnfinishedBid("Which suit?")
         return Bid(hand, first, suit=said_suit)
     return Bid(hand, first)
 
@@ -276,16 +346,41 @@ class LiarsPokerAgent(Agent):
         self.speaker = speaker
         self.voice = VoiceGame()
         self.heard = ""  # the player's words that are not answered yet
-        self.last_message_id = None
+        self.waiting: asyncio.Task | None = None  # runs while an unfinished bid gets more time
 
     async def on_enter(self) -> None:
         self.speak(self.voice.start_text())
 
     def remember(self, words: str) -> None:
-        """Join an answer to an unfinished bid, unless the player starts a different move."""
+        """Join the words to an unfinished bid, unless the player starts a different move."""
         if said_one_of(LIAR_SAID + NEW_GAME_SAID, words):
             self.heard = ""
         self.heard = f"{self.heard} {words}".strip()
+
+    async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
+        """The player stopped talking. An unfinished bid is kept, and is not sent to the model."""
+        self.stop_waiting()  # the player went on
+        self.remember(new_message.text_content or "")
+        question = missing_part(self.heard)
+        if question:
+            self.ask_later(question)
+            raise StopResponse()
+
+    def stop_waiting(self) -> None:
+        if self.waiting:
+            self.waiting.cancel()
+
+    def ask_later(self, question: str) -> None:
+        self.stop_waiting()
+        self.waiting = asyncio.create_task(self.wait_and_ask(question))
+
+    async def wait_and_ask(self, question: str) -> None:
+        """Ask after one quiet second. If the player goes on, their next words cancel this."""
+        quiet = 0.0
+        while quiet < EXTRA_WAIT:
+            await asyncio.sleep(0.05)
+            quiet = 0.0 if self.session.user_state == "speaking" else quiet + 0.05
+        self.speak(question)
 
     async def llm_node(self, chat_ctx, tools, model_settings):
         """Ask the model which tool to call, and pass on only that.
@@ -293,10 +388,6 @@ class LiarsPokerAgent(Agent):
         The model sees only the words it must judge now. With the older words it often
         picked the wrong tool. Its own words are never spoken.
         """
-        message = [item for item in chat_ctx.messages() if item.role == "user"][-1]
-        if message.id != self.last_message_id:
-            self.last_message_id = message.id
-            self.remember(message.text_content or "")
         short_ctx = ChatContext.empty()
         short_ctx.add_message(role="system", content=INSTRUCTIONS)
         short_ctx.add_message(role="user", content=self.heard)
@@ -336,15 +427,15 @@ class LiarsPokerAgent(Agent):
         """Make one move and speak the line. The tool result has no cards of the player."""
         if not self.heard:
             return None  # a second tool call for the same words: the player did not speak again
-        unfinished = False
         try:
             line = move()
+        except UnfinishedBid as error:
+            self.ask_later(str(error))  # the words are kept, so the next words can complete the bid
+            return ToolResult(str(error), reply_required=False)
         except ValueError as error:
             line = str(error)
-            unfinished = isinstance(error, UnfinishedBid)
         self.speak(line)
-        if not unfinished:
-            self.heard = ""  # an unfinished bid is kept, so the next answer can complete it
+        self.heard = ""
         return ToolResult(self.voice.for_model(line), reply_required=False)
 
     @function_tool

@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 import agent
-from agent import LiarsPokerAgent, Speaker, VoiceGame, clean_tool_name, read_bid
-from livekit.agents.llm import ChatContext
+from agent import LiarsPokerAgent, Speaker, VoiceGame, clean_tool_name, missing_part, read_bid
+from livekit.agents import StopResponse
+from livekit.agents.llm import ChatContext, ChatMessage
 from play import show
 from rules import Bid, Card, make_deck
 
@@ -76,14 +77,51 @@ def test_parts_that_the_hand_does_not_need_are_dropped():
 @pytest.mark.parametrize("args, heard, question", [
     (("pair", "null", "null", "null"), "एक pair", "Which rank"),
     (("flush", "ace", "null", "null"), "ace flush", "Which suit"),
-    (("two_pair", "king", "null", "null"), "two pair kings", "Which two ranks"),
-    (("full_house", "king", "null", "null"), "full house kings", "Which two ranks"),
+    (("two_pair", "king", "null", "null"), "two pair kings", "And the second rank"),
+    (("full_house", "king", "null", "null"), "full house kings", "And the second rank"),
     (("pair", "fifteen", "null", "null"), "pair of fifteen", "Which rank"),
     (("banana", "king", "null", "null"), "banana of kings", "Which hand"),
 ])
 def test_unclear_bid_gets_a_question(args, heard, question):
     with pytest.raises(ValueError, match=question):
         read_bid(*args, heard)
+
+
+# --- code sees that a bid is not finished ---
+
+
+@pytest.mark.parametrize("words, question", [
+    ("pair of...", "Which rank?"),
+    ("1 pair.", "Which rank?"),
+    ("एक जोड़ा", "Which rank?"),
+    ("Two pair,", "Which two ranks?"),
+    ("two pair kings and...", "And the second rank?"),
+    ("2 pair, kings and kings", "And the second rank?"),
+    ("Full house, queens", "And the second rank?"),
+    ("three of a kind", "Which rank?"),  # this three is not a rank
+    ("4 of a kind.", "Which rank?"),
+    ("straight", "Which rank?"),
+    ("flush", "Which rank?"),
+    ("flush, ace", "Which suit?"),
+    ("clubs straight flush", "Which rank?"),
+    ("kings का", "Which hand?"),
+    ("ace high, spades", "Which hand?"),  # not a high card bid: "flush" is still to come
+    ("मैं बोलता हूँ", "Which hand?"),
+    ("I bid", "Which hand?"),
+])
+def test_unfinished_bid_is_seen_by_code(words, question):
+    assert missing_part(words) == question
+
+
+@pytest.mark.parametrize("words", [
+    "pair of kings", "Two pair, kings and threes.", "three of a kind, threes", "Jack hi!",
+    "ace high, spades flush", "Full house, queens and fours.", "बादशाह का जोड़ा",
+    "3 इक्के", "two kings",  # complete without a hand word
+    "liar", "झूठ! मैं नहीं मानता।", "new game", "last bid क्या थी?", "Yes.", "हाँ।", "okay", "hi", "",
+    "what is a pair?",  # a question, not a bid
+])
+def test_other_words_are_not_an_unfinished_bid(words):
+    assert missing_part(words) is None
 
 
 @pytest.mark.parametrize("args, heard", [
@@ -264,9 +302,7 @@ def test_second_tool_call_for_the_same_words_is_ignored(liars_agent, monkeypatch
 def test_an_answer_completes_the_bid(liars_agent, monkeypatch):
     bot_will(monkeypatch, Bid("pair", A))
     liars_agent.heard = "एक pair"
-    result = asyncio.run(liars_agent.make_bid(None, "pair", "null"))
-    assert "Which rank" in result.output
-    liars_agent.remember("Kings.")
+    hear(liars_agent, "Kings.")
     asyncio.run(liars_agent.make_bid(None, "pair", "king"))
     assert liars_agent.voice.game.bids[0] == Bid("pair", K)
 
@@ -366,7 +402,7 @@ def test_instructions_name_no_card(liars_agent):
 # --- when the player says something that is not a move ---
 
 
-def run_llm_node(liars_agent, monkeypatch, *chunks, words="Yes."):
+def run_llm_node(liars_agent, monkeypatch, *chunks):
     """Run the model step with fixed model output. Returns what is passed on."""
 
     async def fake_model(*_):
@@ -374,9 +410,7 @@ def run_llm_node(liars_agent, monkeypatch, *chunks, words="Yes."):
             yield chunk
 
     async def collect():
-        chat_ctx = ChatContext()
-        chat_ctx.add_message(role="user", content=words)
-        return [chunk async for chunk in liars_agent.llm_node(chat_ctx, [], None)]
+        return [chunk async for chunk in liars_agent.llm_node(ChatContext(), [], None)]
 
     monkeypatch.setattr(agent.Agent.default, "llm_node", fake_model)
     return asyncio.run(collect())
@@ -411,44 +445,39 @@ def test_tool_call_is_passed_on_without_the_fixed_line(liars_agent, monkeypatch)
 # --- the model sees only the words it must judge now ---
 
 
-def words_sent_to_the_model(liars_agent, monkeypatch, *player_said):
-    """Each item is one thing the player said. The model calls no tool."""
+def hear(liars_agent, words):
+    """The player stops talking. Returns True if the words go on to the model."""
+    message = ChatMessage(role="user", content=[words])
+    try:
+        asyncio.run(liars_agent.on_user_turn_completed(ChatContext(), message))
+    except StopResponse:
+        return False
+    return True
+
+
+def test_model_gets_only_the_new_words(liars_agent, monkeypatch):
     sent = []
 
     async def fake_model(_, chat_ctx, *__):
         sent.append([(m.role, m.text_content) for m in chat_ctx.messages()])
         yield model_chunk("ok")
 
-    async def talk():
-        chat_ctx = ChatContext()
-        for words in player_said:
-            chat_ctx.add_message(role="user", content=words)
-            async for _ in liars_agent.llm_node(chat_ctx, [], None):
-                pass
+    async def ask_model():
+        async for _ in liars_agent.llm_node(ChatContext(), [], None):
+            pass
 
     monkeypatch.setattr(agent.Agent.default, "llm_node", fake_model)
-    asyncio.run(talk())
-    return sent
-
-
-def test_old_words_are_not_sent_again(liars_agent, monkeypatch):
-    sent = words_sent_to_the_model(liars_agent, monkeypatch, "Yes.", "pair of nines")
-    assert sent[1] == [("system", agent.INSTRUCTIONS), ("user", "pair of nines")]
-
-
-def test_answer_is_joined_to_the_unfinished_bid(liars_agent, monkeypatch):
-    liars_agent.heard = "एक pair"
-    asyncio.run(liars_agent.make_bid(None, "pair", "null"))  # the bot asks: Which rank?
-    sent = words_sent_to_the_model(liars_agent, monkeypatch, "Kings.")
-    assert sent[0][1] == ("user", "एक pair Kings.")
+    for words in ("Yes.", "what is a pair?"):
+        assert hear(liars_agent, words)
+        asyncio.run(ask_model())
+    assert sent[1] == [("system", agent.INSTRUCTIONS), ("user", "what is a pair?")]
 
 
 @pytest.mark.parametrize("words", ["liar", "new game"])
-def test_a_new_move_drops_the_unfinished_bid(liars_agent, monkeypatch, words):
+def test_a_new_move_drops_the_unfinished_bid(liars_agent, words):
     liars_agent.heard = "एक pair"
-    asyncio.run(liars_agent.make_bid(None, "pair", "null"))
-    sent = words_sent_to_the_model(liars_agent, monkeypatch, words)
-    assert sent[0][1] == ("user", words)
+    hear(liars_agent, words)
+    assert liars_agent.heard == words
 
 
 def test_refused_bid_is_forgotten(liars_agent):
@@ -458,6 +487,86 @@ def test_refused_bid_is_forgotten(liars_agent):
     result = asyncio.run(liars_agent.make_bid(None, "pair", "nine"))
     assert "not higher" in result.output
     assert liars_agent.heard == ""
+
+
+# --- an unfinished bid gets one more second ---
+
+
+@pytest.fixture
+def waiting(liars_agent, monkeypatch):
+    """The real waiting code, with a short wait and a player who can start and stop talking."""
+    monkeypatch.setattr(agent, "EXTRA_WAIT", 0.1)
+    liars_agent.session.user_state = "listening"
+
+    async def turn(words):
+        message = ChatMessage(role="user", content=[words])
+        try:
+            await liars_agent.on_user_turn_completed(ChatContext(), message)
+        except StopResponse:
+            return False
+        return True
+
+    liars_agent.turn = turn
+    return liars_agent
+
+
+def test_player_who_goes_on_is_not_asked_anything(waiting):
+    async def talk():
+        assert await waiting.turn("two pair, kings and...") is False  # not sent to the model
+        await asyncio.sleep(0.05)
+        await waiting.turn("threes")
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert waiting.heard == "two pair, kings and... threes"
+    assert not any(line.endswith("?") for line in waiting.said)
+
+
+def test_player_who_stops_is_asked_once_for_the_missing_part(waiting):
+    async def talk():
+        await waiting.turn("two pair, kings and...")
+        await asyncio.sleep(0.05)
+        assert waiting.said == []  # still waiting
+        await asyncio.sleep(0.4)
+
+    asyncio.run(talk())
+    assert waiting.said == ["And the second rank?"]
+    assert waiting.heard == "two pair, kings and..."  # kept for the answer
+
+
+def test_bot_never_asks_while_the_player_is_talking(waiting):
+    async def talk():
+        await waiting.turn("pair of")
+        waiting.session.user_state = "speaking"
+        await asyncio.sleep(0.4)
+        assert waiting.said == []
+        waiting.session.user_state = "listening"  # it was only a cough: no words came
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert waiting.said == ["Which rank?"]
+
+
+def test_unfinished_bid_found_by_the_model_also_waits(waiting):
+    async def talk():
+        waiting.heard = "मेरे पास pair"
+        assert "Which rank" in (await waiting.make_bid(None, "pair", "null")).output
+        assert waiting.said == []
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert waiting.said == ["Which rank?"]
+
+
+def test_two_tool_calls_for_one_unfinished_bid_ask_only_once(waiting):
+    async def talk():
+        waiting.heard = "मेरे पास pair"
+        await waiting.make_bid(None, "pair", "null")
+        await waiting.make_bid(None, "pair", "null")
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert waiting.said == ["Which rank?"]
 
 
 # --- the audio of a line ---
