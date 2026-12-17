@@ -178,8 +178,48 @@ without a look.
 After each voice game, the bot says a short tell report and the screen shows the full one:
 your bids, bluffs and pauses in all games since the program started. It is only in memory.
 
+## What it uses
+
+- LiveKit Agents runs the voice session: the microphone, the turns and the sound.
+- Sarvam `saaras:v4` turns speech into text.
+- Sarvam `bulbul:v4-flash` is the bot's voice.
+- Sarvam `sarvam-105b` is the LLM. It is used only for words that the code cannot read. It
+  never gets anyone's hidden cards, and it does not choose the bot's moves.
+
+`PROMPT.md` is the prompt I gave to Claude Code, with the rules and the design. The prompt
+for the Sarvam LLM is `INSTRUCTIONS` in `agent.py`. The voice settings are also in
+`agent.py`: at the top of the file and in `make_session`.
+
+## How it was made
+
+Claude Code wrote the code. I (Raghav) chose the game, the rules and the design decisions,
+and I tested it with my own voice.
+
+## Results from two real games
+
+These are my games on 17 December 2026. The numbers come from `turns.jsonl`. A turn is each
+time I spoke and the bot answered, also when it did not understand me.
+
+| Game | Turns | Median total time | Worst total time |
+|---|---|---|---|
+| 19:00 | 21 | 1.45 s | 2.35 s |
+| 23:06 | 27 | 1.24 s | 2.44 s |
+| Both | 48 | 1.25 s | 2.44 s |
+
+The total time goes from my last word to the bot's first sound. Each total includes a fixed
+guess of 0.7 s, because Sarvam reports the end of speech late. One turn at 19:00 has no total,
+because the bot made no sound before I spoke again. It is not in the times.
+
+## What still breaks
+
+- "Ace" and "jack" are often misheard.
+- The bot usually asks again, but it can still read a bid wrong.
+- It needs headphones. Without them, the bot can hear itself.
+- If people talk near you, your turn stays open and the bot waits.
+- If the internet drops, the game ends. The window stays open, so press Ctrl+C and start again.
+
 ## Credit
 
-Kushagra Garg made a website for this game: github.com/USI-27/Liars-Poker.
+Udbhav Singh made a website for this game: github.com/USI-27/Liars-Poker.
 The idea that the bot reads your bids comes from that website's bot. The weights
 are now different, and the code in this project is new.
