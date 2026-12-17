@@ -595,7 +595,8 @@ class LiarsPokerAgent(Agent):
         self.speaker = speaker
         self.log = log
         self.state_file = state_file
-        self.bot_talking = False
+        self.speech = None  # LiveKit's SpeechHandle for the bot's newest speech
+        self.picture: dict = {}  # what the page shows of the game
         self.last_heard: str | None = None  # for the page. It stays until the player talks again
         self.understood: str | None = None  # the move that was read from the words, for the log
         self.voice = VoiceGame()
@@ -608,23 +609,19 @@ class LiarsPokerAgent(Agent):
         self.waiting: asyncio.Task | None = None  # runs while an unfinished bid gets more time
 
     async def on_enter(self) -> None:
-        self.session.on("agent_state_changed", self.on_bot_state)
+        self.session.on("agent_state_changed", self.log.bot_state)
         self.session.on("user_state_changed", self.log.player_state)
         self.session.on("error", self.on_error)
         self.session.on("close", lambda _: self.log.close())
         self.speak(self.voice.start_text())
 
-    def on_bot_state(self, event) -> None:
-        self.log.bot_state(event)
-        self.bot_talking = event.new_state == "speaking"
-        self.update_page()
-
     def update_page(self) -> None:
+        """The page keeps its old picture until the bot's speech is finished, stopped or failed."""
         voice = self.voice
-        state = make_state(
-            voice.game, voice.last_result, voice.records, self.last_heard, self.bot_talking
-        )
-        write_state(self.state_file, state)
+        talking = self.speech is not None and not self.speech.done()
+        if not talking:
+            self.picture = make_state(voice.game, voice.last_result, voice.records, self.last_heard)
+        write_state(self.state_file, self.picture | {"bot_talking": talking})
 
     def on_error(self, event) -> None:
         """Log only the kind of error, because the full text could hold anything."""
@@ -747,12 +744,15 @@ class LiarsPokerAgent(Agent):
         audio = self.speaker.frames(lines)  # the line with the player's cards is not saved
         text = " ".join(line for line, _ in lines)
         self.print_screen(text)
-        self.update_page()
         self.log.answered(hide_cards(self.really_heard, self.heard), self.understood)
         self.asked_rank = text == "Which rank?"
-        self.session.say(
-            text, audio=audio, add_to_chat_ctx=False, allow_interruptions=can_interrupt
-        )
+        try:
+            self.speech = self.session.say(
+                text, audio=audio, add_to_chat_ctx=False, allow_interruptions=can_interrupt
+            )
+            self.speech.add_done_callback(lambda _: self.update_page())
+        finally:
+            self.update_page()  # without a speech, the page shows the new picture now
 
     def print_screen(self, line: str) -> None:
         """Only for the human, on their own screen. Nothing here goes to the model."""

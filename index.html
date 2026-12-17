@@ -62,11 +62,9 @@ function card({rank, suit}) {
 }
 
 function turnText(state) {
-  const talking = state.bot_talking ? "The bot is talking." : "The bot is quiet.";
-  if (state.winner) {
-    return `Game over. ${state.winner === "human" ? "You win" : "The bot wins"}. ${talking}`;
-  }
-  return `${state.turn === "human" ? "Your turn" : "The bot's turn"}. ${talking}`;
+  if (state.bot_talking) return "The bot is talking";
+  if (state.winner) return `Game over. ${state.winner === "human" ? "You win" : "The bot wins"}`;
+  return state.turn === "human" ? "Your turn" : "The bot's turn";
 }
 
 function resultText({bid, bidder, was_true, loser}) {
@@ -75,8 +73,9 @@ function resultText({bid, bidder, was_true, loser}) {
 }
 
 function show(state) {
-  $("game").hidden = false;
   $("turn").textContent = turnText(state);
+  $("game").hidden = !state.my_cards;  // no cards yet during the bot's very first speech
+  if (!state.my_cards) return;
   $("last-bid").textContent = state.last_bid ?? "none";
   $("heard").textContent = state.heard ?? "nothing yet";
   $("bot-count").textContent = `${state.bot_card_count} cards`;

@@ -13,8 +13,9 @@ terminal by typing, but without the page and the tell report.
     uv run --env-file .env python make_audio.py       # count what is missing from the saved audio
 
 For a voice game, run `agent.py` and `web.py` in two terminals. `web.py` gives out only
-the page and `state.json`, and only to this computer. The agent writes `state.json` after
-every change. It never has the bot's cards before they are shown.
+the page and `state.json`, and only to this computer. While the bot talks, the page keeps
+the old picture. The agent writes the new one to `state.json` when the bot is done. It never
+has the bot's cards before they are shown.
 
 Voice needs a `.env` file with `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`
 and `SARVAM_API_KEY`. Use headphones, so that the bot does not hear itself.

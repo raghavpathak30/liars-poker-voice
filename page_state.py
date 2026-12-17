@@ -1,4 +1,4 @@
-"""What the web page may see. agent.py writes it to state.json after every change."""
+"""What the web page may see. agent.py writes it to state.json."""
 
 import json
 import os
@@ -22,7 +22,6 @@ def make_state(
     shown: RoundResult | None,
     records: list[BidRecord],
     heard: str | None,
-    bot_talking: bool,
 ) -> dict:
     """`shown` is the last round that was shown after "liar", or None.
 
@@ -31,7 +30,6 @@ def make_state(
     return {
         "turn": game.turn,
         "winner": game.winner,
-        "bot_talking": bot_talking,
         "last_bid": describe(game.bids[-1]) if game.bids else None,
         "heard": heard,
         "bot_card_count": len(game.hands["bot"]),

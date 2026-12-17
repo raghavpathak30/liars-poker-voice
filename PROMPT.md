@@ -109,7 +109,7 @@ Note: I planned to write `rules.py` myself, but Claude Code wrote it and I studi
 **Step 3: voice.** Connect the game to LiveKit. Tools: `make_bid(hand, rank, second_rank, suit)`, `call_liar()`, `repeat_last_bid()`, `new_game()`. Test it with the LiveKit console before making the page.
 
 **Step 4: page.** The page only shows the game. Sound stays in the console.
-- After every change, the agent writes `state.json`. It writes a temporary file and renames it, so the page never reads half a file.
+- After every change, the agent writes `state.json`. The page must not be ahead of the voice: until the bot's speech is finished, interrupted or failed, it keeps the old picture and shows "The bot is talking" in place of "Your turn". It writes a temporary file and renames it, so the page never reads half a file.
 - `web.py` uses only Python's standard library. It serves `index.html` and `state.json`, and nothing else, on 127.0.0.1.
 - `index.html` is one plain file that reads `state.json` every half second.
 - Show, from top to bottom: whose turn it is and if the bot is talking, the last bid, what was heard, the bot's card count, and my cards, large. After "liar", show both hands and who lost, until my next bid. After a game, show the tell report with a button that copies it.

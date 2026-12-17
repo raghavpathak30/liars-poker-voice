@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import re
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -27,8 +28,9 @@ from agent import (
 )
 from bot import all_bids
 from rich.console import ColorSystem
-from livekit.agents import APIError, APIStatusError, StopResponse
+from livekit.agents import AgentSession, APIError, APIStatusError, StopResponse
 from livekit.agents.llm import ChatContext, ChatMessage
+from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 from livekit.rtc import AudioFrame
 from page_state import write_state
 from play import show
@@ -370,6 +372,25 @@ def test_records_are_kept_when_a_new_game_starts(monkeypatch):
 # --- the real tools, with a fake session in place of the voice ---
 
 
+class FakeSpeech:
+    """Like LiveKit's SpeechHandle. It is done when a test calls end()."""
+
+    def __init__(self, ended):
+        self.ended = ended
+        self.callbacks = []
+
+    def done(self):
+        return self.ended
+
+    def add_done_callback(self, callback):
+        self.callbacks.append(callback)
+
+    def end(self):
+        self.ended = True
+        for callback in self.callbacks:
+            callback(self)
+
+
 @pytest.fixture
 def liars_agent(monkeypatch, tmp_path, tmp_path_factory):
     said = []
@@ -380,12 +401,15 @@ def liars_agent(monkeypatch, tmp_path, tmp_path_factory):
         assert add_to_chat_ctx is False  # the spoken line never goes to the model
         said.append(line)
         can_interrupt.append(allow_interruptions)
+        liar.last_speech = FakeSpeech(ended=not liar.speech_takes_time)
+        return liar.last_speech
 
     monkeypatch.setattr(LiarsPokerAgent, "session", SimpleNamespace(say=say))
     log = TurnLog(tmp_path / "log" / "turns.jsonl")
     state_file = tmp_path_factory.mktemp("page") / "state.json"
     liar = LiarsPokerAgent(Speaker(tts=None, folder=None), log, state_file)
     liar.voice = voice_game()
+    liar.speech_takes_time = False
     agent.new_errors.clear()
     liar.said = said
     liar.can_interrupt = can_interrupt
@@ -1342,10 +1366,6 @@ def short(cards):
     return [{"rank": names.get(card.rank, str(card.rank)), "suit": card.suit} for card in cards]
 
 
-def bot_state(new_state):
-    return SimpleNamespace(old_state="listening", new_state=new_state, created_at=1.0)
-
-
 def test_state_in_the_middle_of_a_round(liars_agent, monkeypatch):
     bot_will(monkeypatch, Bid("pair", K))
     hear(liars_agent, "pair of nines")
@@ -1362,11 +1382,125 @@ def test_state_in_the_middle_of_a_round(liars_agent, monkeypatch):
     }
 
 
-def test_state_says_when_the_bot_is_talking(liars_agent):
-    liars_agent.on_bot_state(bot_state("speaking"))
-    assert state_of(liars_agent)["bot_talking"] is True
-    liars_agent.on_bot_state(bot_state("listening"))
-    assert state_of(liars_agent)["bot_talking"] is False
+def test_page_keeps_the_old_picture_until_the_speech_is_done(liars_agent, monkeypatch):
+    liars_agent.speak("Your bid.")
+    old = state_of(liars_agent)
+    liars_agent.speech_takes_time = True
+    bot_will(monkeypatch, None, Bid("pair", 2))
+    hear(liars_agent, "pair of aces")  # the bot calls
+    talking = state_of(liars_agent)
+    assert talking.pop("bot_talking") is True
+    assert talking.pop("heard") == "pair of aces"
+    assert talking == {key: old[key] for key in talking}  # no new bid, result or card
+    liars_agent.last_speech.end()
+    new = state_of(liars_agent)
+    assert new["bot_talking"] is False
+    assert new["reveal"]["bid"] == "pair of aces"
+    assert new["my_cards"] == short(liars_agent.voice.game.hands["human"]) != old["my_cards"]
+
+
+def test_page_has_no_cards_during_the_first_speech(liars_agent):
+    liars_agent.speech_takes_time = True
+    liars_agent.speak(liars_agent.voice.start_text())
+    assert state_of(liars_agent) == {"bot_talking": True}
+
+
+def test_page_is_not_updated_by_an_old_speech_while_a_new_one_is_playing(liars_agent, monkeypatch):
+    liars_agent.speak("Your bid.")
+    liars_agent.speech_takes_time = True
+    liars_agent.speak("Your bid.")
+    first = liars_agent.last_speech
+    bot_will(monkeypatch, Bid("pair", K))
+    liars_agent.heard = "pair of nines"
+    liars_agent.play(lambda: liars_agent.bid(Bid("pair", 9)))
+    first.end()
+    assert state_of(liars_agent)["last_bid"] is None
+    liars_agent.last_speech.end()
+    assert state_of(liars_agent)["last_bid"] == "pair of kings"
+
+
+def test_page_is_updated_at_once_if_there_is_no_speech(liars_agent, monkeypatch):
+    def no_speech(*_, **__):
+        raise RuntimeError("AgentSession isn't running")
+
+    monkeypatch.setattr(liars_agent.session, "say", no_speech)
+    bot_will(monkeypatch, Bid("pair", K))
+    with pytest.raises(RuntimeError):
+        hear(liars_agent, "pair of nines")
+    state = state_of(liars_agent)
+    assert (state["last_bid"], state["bot_talking"]) == ("pair of kings", False)
+
+
+class FakeSpeakers(AudioOutput):
+    """Plays the sound in real time, but nobody hears it."""
+
+    def __init__(self):
+        super().__init__(label="test", capabilities=AudioOutputCapabilities(pause=False), sample_rate=24000)
+        self.length, self.timer = 0.0, None
+
+    async def capture_frame(self, frame):
+        await super().capture_frame(frame)
+        if not self.length:
+            self.on_playback_started(created_at=time.time())
+        self.length += frame.duration
+
+    def flush(self):
+        super().flush()
+        self.timer = asyncio.get_running_loop().call_later(self.length, self.stop, False)
+
+    def clear_buffer(self):
+        if self.timer:
+            self.timer.cancel()
+        self.stop(True)
+
+    def stop(self, interrupted):
+        if self.length:
+            length, self.length = self.length, 0.0
+            self.on_playback_finished(playback_position=length, interrupted=interrupted)
+
+
+@pytest.mark.parametrize("ending", ["finished", "interrupted", "failed"])
+def test_page_is_updated_however_a_real_speech_ends(tmp_path, monkeypatch, ending):
+    """A real LiveKit session, so this tests the real SpeechHandle."""
+    bot_will(monkeypatch, Bid("pair", K))
+    can_fail = []
+
+    class FakeSpeaker:
+        async def frames(self, lines):
+            for _ in range(8):
+                yield AudioFrame(bytes(4800), 24000, 1, 2400)  # 0.1 seconds
+            if can_fail:
+                raise RuntimeError("the voice failed")
+
+    async def talk():
+        if ending == "failed":  # LiveKit reports this planned error again at the end. Keep it quiet
+            asyncio.get_running_loop().set_exception_handler(lambda *_: None)
+        liar = LiarsPokerAgent(FakeSpeaker(), TurnLog(tmp_path / "turns.jsonl"), tmp_path / "state.json")
+        liar.voice = voice_game()
+        session = AgentSession(vad=None)
+        session.output.audio = FakeSpeakers()
+        await session.start(liar)
+        await asyncio.sleep(1.2)  # the first speech
+        if ending == "failed":
+            can_fail.append(True)
+        liar.heard = "pair of nines"
+        liar.play(lambda: liar.bid(Bid("pair", 9)))
+        speech = liar.speech
+        await asyncio.sleep(0.4)
+        during = state_of(liar)
+        if ending == "interrupted":
+            speech.interrupt()
+        await asyncio.wait_for(speech, 5)
+        await asyncio.sleep(0.05)
+        after = state_of(liar)
+        await session.aclose()
+        return during, after, speech.interrupted
+
+    during, after, interrupted = asyncio.run(talk())
+    assert interrupted is (ending == "interrupted")
+    if ending != "failed":  # a failed speech may end before this moment
+        assert (during["bot_talking"], during["last_bid"]) == (True, None)
+    assert (after["bot_talking"], after["last_bid"]) == (False, "pair of kings")
 
 
 def test_state_has_the_words_as_soon_as_they_are_heard(waiting):
@@ -1423,14 +1557,23 @@ def test_page_never_reads_half_a_file(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("seed", range(30))
 def test_state_never_has_the_bots_cards_before_they_are_shown(liars_agent, monkeypatch, seed):
-    """Play a full game with the real bot, and check the file after every single write."""
+    """Play a full game with the real bot, and check the file after every single write.
+
+    While the bot talks, the page must also have no new bid, result or card of mine.
+    """
     random.seed(seed)
     voice = liars_agent.voice = VoiceGame()
     checked = []
+    old_picture = {}
 
     def write_and_check(path, state):
         write_state(path, state)
         state, game = state_of(liars_agent), voice.game
+        if state.pop("bot_talking"):
+            assert state == old_picture
+            return
+        old_picture.clear()
+        old_picture.update(state)
         reveal = state.pop("reveal")
         if reveal:  # only the cards of a round that is over
             assert reveal["bot_cards"] == short(voice.last_result.hands["bot"])
@@ -1442,13 +1585,14 @@ def test_state_never_has_the_bots_cards_before_they_are_shown(liars_agent, monke
         assert state.pop("report") == (full_report(make_report(voice.records)) if game.winner else None)
         assert state.pop("turn") == game.turn
         assert state.pop("winner") == game.winner
-        assert isinstance(state.pop("bot_talking"), bool)
         assert state == {}  # nothing that this test does not know
         checked.append(bool(reveal))
 
     monkeypatch.setattr(agent, "write_state", write_and_check)
     said = []
+    liars_agent.speech_takes_time = True
     liars_agent.speak(voice.start_text())
+    liars_agent.last_speech.end()
     while voice.game.winner is None:
         last = voice.game.bids[-1] if voice.game.bids else None
         higher = [bid for bid in all_bids() if last is None or is_higher(bid, last)]
@@ -1457,9 +1601,8 @@ def test_state_never_has_the_bots_cards_before_they_are_shown(liars_agent, monke
             said.append(words)
             if hear(liars_agent, words):
                 liars_agent.say_status()  # what happens when the model calls no tool
-            liars_agent.on_bot_state(bot_state("speaking"))
-            liars_agent.on_bot_state(bot_state("listening"))
-    assert len(checked) > 20 and True in checked and False in checked
+            liars_agent.last_speech.end()
+    assert len(checked) >= 10 and True in checked and False in checked
 
 
 # --- when the Sarvam credits are finished ---
@@ -1679,6 +1822,7 @@ def test_lines_with_my_cards_are_never_saved(liars_agent, tmp_path, monkeypatch,
             return [frame async for frame in audio]
 
         sounds.append(asyncio.run(listen()))
+        return FakeSpeech(ended=True)
 
     monkeypatch.setattr(liars_agent.session, "say", say)
     voice = liars_agent.voice = VoiceGame()
