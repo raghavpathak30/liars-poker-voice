@@ -316,6 +316,13 @@ def read_bid(
     return build_bid(hand, model_ranks, [said_suit] if said_suit else [])
 
 
+def is_whole_bid(words: str) -> bool:
+    try:
+        return read_words(words) is not None
+    except ValueError:
+        return False
+
+
 def ends_in_x_high(heard: str) -> bool:
     words = words_in(heard)
     ranks = [name for names in RANK_SAID.values() for name in names]
@@ -610,8 +617,13 @@ class LiarsPokerAgent(Agent):
         """Join the words to an unfinished bid, unless the player starts a different move."""
         if said_one_of(LIAR_SAID + NEW_GAME_SAID, words) or asks_for_my_cards(words):
             self.forget_words()
+        new = hear_ace(words, self.asked_rank)
+        joined = hear_ace(f"{self.heard} {new}".strip())
+        if is_whole_bid(new) and fits_two_bids(*parts_said(joined)[:3]):
+            self.forget_words()  # not an answer to the bot's question, but a new bid
+            joined = new
+        self.heard = joined
         self.really_heard = f"{self.really_heard} {words}".strip()
-        self.heard = hear_ace(f"{self.heard} {hear_ace(words, self.asked_rank)}".strip())
 
     def forget_words(self) -> None:
         self.heard = self.really_heard = ""

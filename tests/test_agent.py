@@ -931,6 +931,35 @@ def test_s_answers_the_question_which_rank(waiting, monkeypatch):
     assert logged(waiting)[1]["heard"] == "एक pair S"  # the log keeps what was really heard
 
 
+@pytest.mark.parametrize("first, then, bid", [
+    ("Is hi.", "pair of nines and pair of seven.", Bid("two_pair", 9, 7)),
+    ("hearts flush", "pair of kings", Bid("pair", K)),
+    ("hearts flush", "ace high", Bid("flush", A, suit="hearts")),  # this one is an answer
+    ("pair", "nines", Bid("pair", 9)),
+])
+def test_after_a_question_the_player_may_answer_or_say_a_new_whole_bid(waiting, monkeypatch, first, then, bid):
+    bot_will(monkeypatch, Bid("four_of_a_kind", A))
+
+    async def talk():
+        await waiting.turn(first)
+        await asyncio.sleep(0.3)
+        await waiting.turn(then)
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert waiting.voice.game.bids[0] == bid
+
+
+def test_ace_high_still_completes_a_flush_said_with_other_words(waiting):
+    async def talk():
+        assert await waiting.turn("Okay then hearts flush") is True
+        await waiting.make_bid(None, "flush", None, None, "hearts")
+        assert await waiting.turn("ace high") is True  # the model gets all the words
+
+    asyncio.run(talk())
+    assert waiting.heard == "Okay then hearts flush ace high"
+
+
 def test_s_is_an_ace_only_right_after_the_question(waiting):
     async def talk():
         await waiting.turn("एक pair")
