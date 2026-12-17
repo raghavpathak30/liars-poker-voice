@@ -29,7 +29,7 @@ from report import BidRecord
 from rules import HANDS, SUITS, Bid, describe
 
 MIN_DELAY = 0.2  # seconds to wait after Sarvam says "the player stopped"
-EXTRA_WAIT = 1.0  # more seconds to wait if the bid is not finished, such as "pair of..."
+EXTRA_WAIT = 1.0  # more seconds to wait after "pair of..." or "ace high", because more may come
 SILENCE_MS = 400  # silence that Sarvam needs before it says "the player stopped"
 SPEECH_THRESHOLD = 0.6  # how sure Sarvam must be that a sound is speech, from 0 to 1
 MIN_SPEECH_MS = 120  # shorter sounds are ignored. "liar" and "झूठ" still work
@@ -256,6 +256,13 @@ def read_bid(
     return build_bid(hand, model_ranks, [said_suit] if said_suit else [])
 
 
+def is_only_x_high(heard: str) -> bool:
+    """Is this only "ace high"? That is a whole bid, but "spades flush" may still come."""
+    hands, ranks, _, all_known = parts_said(heard)
+    one_high_card = hands == ["high_card"] and len(ranks) == 1
+    return all_known and one_high_card and "card" not in words_in(heard)
+
+
 def is_clear_liar(heard: str) -> bool:
     """Is this only "liar"? "I am not lying" and "liar, pair of kings" are left to the model."""
     heard = re.sub("नहीं (मानता|मानती)", "", " ".join(words_in(heard)))  # "I don't believe it"
@@ -405,8 +412,10 @@ class LiarsPokerAgent(Agent):
         self.remember(new_message.text_content or "")
         if is_clear_liar(self.heard):
             self.play(self.voice.human_calls_liar)
+        elif is_only_x_high(self.heard):
+            self.wait_then(self.play_heard_bid)
         elif parts_said(self.heard)[-1]:
-            self.play(lambda: self.voice.human_bid(read_words(self.heard)))
+            self.play_heard_bid()
         else:
             return
         raise StopResponse()
@@ -415,17 +424,23 @@ class LiarsPokerAgent(Agent):
         if self.waiting:
             self.waiting.cancel()
 
-    def ask_later(self, question: str) -> None:
-        self.stop_waiting()
-        self.waiting = asyncio.create_task(self.wait_and_ask(question))
+    def play_heard_bid(self) -> None:
+        self.play(lambda: self.voice.human_bid(read_words(self.heard)))
 
-    async def wait_and_ask(self, question: str) -> None:
-        """Ask after one quiet second. If the player goes on, their next words cancel this."""
+    def ask_later(self, question: str) -> None:
+        self.wait_then(lambda: self.speak(question))
+
+    def wait_then(self, action) -> None:
+        self.stop_waiting()
+        self.waiting = asyncio.create_task(self.wait_for_quiet(action))
+
+    async def wait_for_quiet(self, action) -> None:
+        """Act after one quiet second. If the player goes on, their next words cancel this."""
         quiet = 0.0
         while quiet < EXTRA_WAIT:
             await asyncio.sleep(0.05)
             quiet = 0.0 if self.session.user_state == "speaking" else quiet + 0.05
-        self.speak(question)
+        action()
 
     async def llm_node(self, chat_ctx, tools, model_settings):
         """Ask the model which tool to call, and pass on only that.

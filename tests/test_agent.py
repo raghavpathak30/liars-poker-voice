@@ -678,6 +678,50 @@ def test_unfinished_bid_found_by_the_model_also_waits(waiting):
     assert waiting.said == ["Which rank?"]
 
 
+def test_x_high_waits_because_flush_may_still_come(waiting, monkeypatch):
+    bot_will(monkeypatch, None, Bid("pair", J))
+
+    async def talk():
+        assert await waiting.turn("Nine high.") is False
+        await asyncio.sleep(0.05)
+        assert waiting.voice.game.bids == []  # not played yet
+        await waiting.turn("Clubs straight flush.")
+
+    asyncio.run(talk())
+    assert waiting.said[0].startswith("You bid nine high, clubs straight flush.")
+
+
+def test_x_high_is_played_once_after_the_wait(waiting, monkeypatch):
+    bot_will(monkeypatch, Bid("pair", K))
+
+    async def talk():
+        await waiting.turn("Ace high.")
+        await asyncio.sleep(0.4)
+
+    asyncio.run(talk())
+    assert waiting.voice.game.bids == [Bid("high_card", A), Bid("pair", K)]
+    assert waiting.heard == ""
+
+
+@pytest.mark.parametrize("words", ["ace high, spades flush", "straight, nine high", "high card king", "pair of kings"])
+def test_other_complete_bids_do_not_wait(liars_agent, monkeypatch, words):
+    bot_will(monkeypatch, Bid("straight_flush", A, suit="clubs"))
+    hear(liars_agent, words)
+    assert len(liars_agent.voice.game.bids) == 2
+
+
+def test_liar_drops_a_waiting_x_high(waiting):
+    waiting.voice.game.bids = [Bid("high_card", 2)]
+
+    async def talk():
+        await waiting.turn("Ace high.")
+        await waiting.turn("liar")
+        await asyncio.sleep(0.3)
+
+    asyncio.run(talk())
+    assert len(waiting.said) == 1 and waiting.said[0].startswith("You call liar.")
+
+
 def test_two_tool_calls_for_one_unfinished_bid_ask_only_once(waiting):
     async def talk():
         waiting.heard = "मेरे पास pair"
