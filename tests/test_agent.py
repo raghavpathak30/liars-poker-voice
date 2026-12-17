@@ -17,6 +17,7 @@ from agent import (
     UnfinishedBid,
     VoiceGame,
     clean_tool_name,
+    hear_ace,
     hide_cards,
     is_clear_liar,
     read_bid,
@@ -201,7 +202,7 @@ def test_words_that_fit_two_bids_are_asked_again(words):
 
 @pytest.mark.parametrize("words", [
     "3 इक्के", "two kings", "full house, दो fours और तीन queens",  # numbers that count cards
-    "pair of kings नहीं", "not a pair of kings", "S high spades flush.", "pair of kings and S", "क्या pair of kings?",
+    "pair of kings नहीं", "not a pair of kings", "pair of kings and S", "flush. S of spades.", "क्या pair of kings?",
     "liar", "झूठ! मैं नहीं मानता।", "new game", "last bid क्या थी?", "Yes.", "हाँ।", "okay", "hi", "हाय", "",
     "what is a pair?",
 ])
@@ -728,6 +729,77 @@ def test_liar_drops_a_waiting_x_high(waiting):
     assert len(waiting.said) == 1 and waiting.said[0].startswith("You call liar.")
 
 
+# --- an ace that was heard as "S" ---
+
+
+@pytest.mark.parametrize("words, bid", [
+    ("S Hi.", Bid("high_card", A)),  # the first four were heard in the first real game
+    ("hearts flush. S. हाय।", Bid("flush", A, suit="hearts")),
+    ("hearts flush. S. हाय। S S हाय।", Bid("flush", A, suit="hearts")),
+    ("S S हाय।", Bid("high_card", A)),
+    ("S high", Bid("high_card", A)),
+    ("S हाई", Bid("high_card", A)),
+    ("एस हाई", Bid("high_card", A)),
+    ("एस high", Bid("high_card", A)),
+    ("ऐस हाय", Bid("high_card", A)),
+    ("S high spades flush.", Bid("flush", A, suit="spades")),
+    ("pair of S", Bid("pair", A)),
+    ("Pair of S S.", Bid("pair", A)),
+    ("pair of एस", Bid("pair", A)),
+    ("pair of ऐस", Bid("pair", A)),
+])
+def test_s_is_an_ace_before_high_and_after_pair_of(words, bid):
+    assert read_words(hear_ace(words)) == bid
+
+
+@pytest.mark.parametrize("words", ["S", "S.", "एस", "ऐस", "S S", "S of spades"])
+def test_s_is_an_ace_when_the_bot_has_just_asked_which_rank(words):
+    assert hear_ace(words, asked_rank=True).startswith("ace")
+
+
+@pytest.mark.parametrize("words", [
+    "S", "एस", "S of spades", "pair of kings and S", "that's high", "yes", "is", "इस", "is high", "इस हाई",
+])
+def test_s_is_not_an_ace_anywhere_else(words):
+    assert hear_ace(words) == words
+
+
+@pytest.mark.parametrize("words", ["is", "इस", "Is."])
+def test_is_never_becomes_an_ace_even_after_which_rank(words):
+    assert hear_ace(words, asked_rank=True) == words
+
+
+@pytest.mark.parametrize("words", ["Is hi.", "is high", "इस हाई", "इस हाय", "pair of is", "pair of इस"])
+def test_is_gets_the_question_which_rank(words):
+    with pytest.raises(UnfinishedBid, match="Which rank"):
+        read_words(hear_ace(words))
+
+
+def test_s_answers_the_question_which_rank(waiting, monkeypatch):
+    bot_will(monkeypatch, None, Bid("pair", J))
+
+    async def talk():
+        await waiting.turn("एक pair")
+        await asyncio.sleep(0.3)
+        assert waiting.said == ["Which rank?"]
+        await waiting.turn("S")
+
+    asyncio.run(talk())
+    assert waiting.said[1].startswith("You bid pair of aces.")
+    assert logged(waiting)[0]["heard"] == "एक pair"
+    assert logged(waiting)[1]["heard"] == "एक pair S"  # the log keeps what was really heard
+
+
+def test_s_is_an_ace_only_right_after_the_question(waiting):
+    async def talk():
+        await waiting.turn("एक pair")
+        await asyncio.sleep(0.3)
+        waiting.speak("Your bid.")  # the bot said something else since
+        assert await waiting.turn("S") is True  # left to the model
+
+    asyncio.run(talk())
+
+
 def test_two_tool_calls_for_one_unfinished_bid_ask_only_once(waiting):
     async def talk():
         waiting.heard = "मेरे पास pair"
@@ -799,10 +871,16 @@ def test_bids_and_other_words_are_logged_as_they_were_heard(words):
     ("king, nine, four", "[card], [card], [card]"),  # not a bid, so maybe a hand
     ("मेरे पास हुकुम का बादशाह है", "मेरे पास [card] का [card] है"),
     ("किंग्स और हार्ट्स, देखो", "[card] और [card], देखो"),
+    ("my cards are S of spades and एस of hearts", "my cards are [card] of [card] and [card] of [card]"),
     ("I have a nine, so pair of kings", "I have a [card], so pair of [card]"),
 ])
 def test_card_values_are_never_logged(words, hidden):
     assert hide_cards(words) == hidden
+
+
+def test_hidden_cards_stay_hidden_if_the_two_texts_do_not_match():
+    words = "my cards are king of hearts, four of a kind, aces"
+    assert "king" not in hide_cards(words, "four of a kind, aces")
 
 
 @pytest.mark.parametrize("seed", range(20))

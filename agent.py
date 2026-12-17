@@ -136,7 +136,7 @@ HAND_SAID = [
 ]
 # Small words that may stand around a bid and change nothing. ("is" becomes "i" in words_in.)
 SMALL_WORDS = ["a", "an", "the", "of", "and", "with", "i", "my", "bid", "say", "one", "1", "um", "uh",
-               "एक", "और", "का", "की", "के", "है", "मैं", "मेरा", "मेरी", "बोलता", "बोलती", "हूँ", "हूं"]
+               "इस", "एक", "और", "का", "की", "के", "है", "मैं", "मेरा", "मेरी", "बोलता", "बोलती", "हूँ", "हूं"]
 
 # The model sometimes picks the wrong tool. It once called new_game, and once call_liar, when
 # the player made a bid. Both cost the player a lot, so one of these words must be said.
@@ -145,6 +145,23 @@ LIAR_SAID = ["liar", "lie", "lying", "bluff", "bluffing", "believe", "jhooth", "
 # "believe" is not here, because of "I believe you".
 CLEAR_LIAR = ["liar", "jhooth", "लायर", "झूठ", "झूठा", "झूठे", "झूठी"]
 NEW_GAME_SAID = ["new", "again", "restart", "start", "नया", "नई", "नयी", "फिर", "दोबारा", "शुरू"]
+
+HIGH_SAID = ["high", "hi", "हाई", "हाय"]
+# "Ace" is often heard as the letter "S". Several in a row count once: "S S" is one ace.
+ACE_HEARD = ["s", "एस", "ऐस"]
+GAP = r"[\s\-\".,;:!?।]+"  # what may stand between two words
+LONE_ACE = rf"(?<![^\s\-\".,;:!?।])(?:{'|'.join(ACE_HEARD)})(?![^\s\-\".,;:!?।])"
+ACES = rf"{LONE_ACE}(?:{GAP}{LONE_ACE})*"
+
+
+def hear_ace(text: str, asked_rank: bool = False) -> str:
+    """Write "ace" for "S" before "high", after "pair of", or if the bot just asked "Which rank?"."""
+    if asked_rank:
+        return re.sub(ACES, "ace", text, flags=re.IGNORECASE)
+    high = "|".join(HIGH_SAID)
+    text = re.sub(rf"{ACES}(?={GAP}(?:{high})(?:{GAP}|$))", "ace", text, flags=re.IGNORECASE)
+    return re.sub(rf"(pair of{GAP}){ACES}", r"\1ace", text, flags=re.IGNORECASE)
+
 
 def words_in(text: str) -> list[str]:
     """Lower-case words without punctuation. "Nines" becomes "nine", and "9s" becomes "9"."""
@@ -197,15 +214,15 @@ def parts_said(text: str) -> tuple[list[str], list[int], list[str], bool]:
     bots_words = re.search(r"(three|3|तीन) \S+ ((and|और) )?(two|2|दो) \S", said)
     all_known = len(words) == len(said.split()) > 0 or bool(hands == ["full_house"] and bots_words)
     ranks, suits, high = [], [], False
-    for word in words:
+    for before, word in zip([""] + words, words):
         rank = next((rank for rank, names in RANK_SAID.items() if word in names), None)
         suit = next((suit for suit, names in SUIT_SAID.items() if word in names), None)
         if rank and rank not in ranks:
             ranks.append(rank)
         elif suit and suit not in suits:
             suits.append(suit)
-        elif word == "high" or (word in ("hi", "हाय", "हाई") and ranks):
-            high = True
+        elif word == "high" or (word in HIGH_SAID and (ranks or before in ("i", "इस"))):
+            high = True  # "is hi" may be an ace, so the bot asks for the rank. "Hi" is a greeting.
         elif not (rank or suit or word == "|" or word in SMALL_WORDS):
             all_known = False
     # "high" also belongs to a straight or a flush. With a suit, the word "flush" is still to come.
@@ -304,21 +321,24 @@ def is_clear_liar(heard: str) -> bool:
     return said_one_of(CLEAR_LIAR, heard) and all(word in CLEAR_LIAR + small for word in words)
 
 
-def hide_cards(heard: str) -> str:
+def hide_cards(heard: str, read_as: str = "") -> str:
     """Replace every rank and suit by "[card]", for the log. A clear bid is kept as it is.
 
     The player may read out their cards, or the microphone may hear the bot say them.
+    `read_as` is the same text with "ace" for "S". It is not trusted if anything else is different.
     """
-    hands, ranks, suits, all_known = parts_said(heard)
+    only_s_changed = hear_ace(heard, asked_rank=True) == hear_ace(read_as, asked_rank=True)
+    hands, ranks, suits, all_known = parts_said(read_as if only_s_changed else heard)
     one_flush = hands in (["flush"], ["straight_flush"]) and not fits_two_bids(hands, ranks, suits)
     if all_known and hands and (one_flush or not suits):
         return heard
     names = [name for table in (RANK_SAID, SUIT_SAID) for said in table.values() for name in said]
+    names += ACE_HEARD
     long_names = tuple(name for name in names if len(name) > 2)  # also finds "किंग्स"
 
     def hide(match) -> str:
         word = match[0].lower()
-        is_card = word.removesuffix("s") in names or word.startswith(long_names)
+        is_card = word in names or word.removesuffix("s") in names or word.startswith(long_names)
         return "[card]" if is_card else match[0]
 
     return re.sub(r"[^\s\-'’\".,;:!?।]+", hide, heard)
@@ -512,7 +532,9 @@ class LiarsPokerAgent(Agent):
         self.log = log
         self.understood: str | None = None  # the move that was read from the words, for the log
         self.voice = VoiceGame()
-        self.heard = ""  # the player's words that are not answered yet
+        self.heard = ""  # the player's words that are not answered yet, with "ace" for "S"
+        self.really_heard = ""  # the same words, unchanged, for the screen and the log
+        self.asked_rank = False  # True if the bot's last words were "Which rank?"
         self.stopping = False  # True after error 402
         self.waiting: asyncio.Task | None = None  # runs while an unfinished bid gets more time
 
@@ -536,8 +558,12 @@ class LiarsPokerAgent(Agent):
     def remember(self, words: str) -> None:
         """Join the words to an unfinished bid, unless the player starts a different move."""
         if said_one_of(LIAR_SAID + NEW_GAME_SAID, words):
-            self.heard = ""
-        self.heard = f"{self.heard} {words}".strip()
+            self.forget_words()
+        self.really_heard = f"{self.really_heard} {words}".strip()
+        self.heard = hear_ace(f"{self.heard} {hear_ace(words, self.asked_rank)}".strip())
+
+    def forget_words(self) -> None:
+        self.heard = self.really_heard = ""
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
         """The player stopped talking. Only words that code cannot read go on to the model."""
@@ -601,7 +627,7 @@ class LiarsPokerAgent(Agent):
         self.log.model(time.time() - started)
         if not called_a_tool:
             self.speak(self.voice.status())
-            self.heard = ""
+            self.forget_words()
 
     def speak(self, text: str) -> None:
         """Print and play a text for the player. It is kept out of the model's history."""
@@ -609,13 +635,14 @@ class LiarsPokerAgent(Agent):
         audio = self.speaker.frames(lines)  # the line with the player's cards is not saved
         text = " ".join(line for line, _ in lines)
         self.print_screen(text)
-        self.log.answered(hide_cards(self.heard), self.understood)
+        self.log.answered(hide_cards(self.really_heard, self.heard), self.understood)
+        self.asked_rank = text == "Which rank?"
         self.session.say(text, audio=audio, add_to_chat_ctx=False)
 
     def print_screen(self, line: str) -> None:
         """Only for the human, on their own screen. Nothing here goes to the model."""
         game = self.voice.game
-        print(f"\nHeard:      {self.heard or '-'}")
+        print(f"\nHeard:      {self.really_heard or '-'}")
         print(f"Bot says:   {line}")
         if self.voice.last_result and not game.bids[1:]:
             hands = self.voice.last_result.hands
@@ -635,7 +662,7 @@ class LiarsPokerAgent(Agent):
         except ValueError as error:
             line = str(error)
         self.speak(line)
-        self.heard = ""
+        self.forget_words()
         return ToolResult(self.voice.for_model(line), reply_required=False)
 
     @function_tool
