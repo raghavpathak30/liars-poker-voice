@@ -722,9 +722,9 @@ class LiarsPokerAgent(Agent):
 
     def speak(self, text: str) -> None:
         """Print and play a text for the player. It is kept out of the model's history."""
-        # LiveKit drops what the player says during a line that cannot be interrupted.
-        can_interrupt = text != MY_CARDS
         lines = [(self.voice.for_player(line), line != MY_CARDS) for line in text.split("\n")]
+        # My cards must not be cut off. LiveKit drops what the player says during such a speech.
+        can_interrupt = MY_CARDS not in text
         audio = self.speaker.frames(lines)  # the line with the player's cards is not saved
         text = " ".join(line for line, _ in lines)
         self.print_screen(text)
@@ -746,6 +746,7 @@ class LiarsPokerAgent(Agent):
         if game.winner:
             print(f"\n{full_report(make_report(self.voice.records))}\n")
         print(f"Last bid:   {describe(game.bids[-1]) if game.bids else '-'}")
+        print(f"Bot has:    {len(game.hands['bot'])} cards")
         print(f"Your cards: {show(game.hands['human'])}", flush=True)
 
     def play(self, move) -> ToolResult | None:

@@ -119,7 +119,7 @@ Note: I planned to write `rules.py` myself, but Claude Code wrote it and I studi
 - Count these bids, but leave their pause out: I asked a question first, I started before the bot had finished, or it is the first bid of a round.
 - Report: number of bids, number of bluffs, bluffs caught, the middle (median) pause before bluffs and before honest bids with the count, and my longest pause with the bid after it.
 - One game is short. In bot-against-bot tests, each side made only 3 or 4 bids per game. So keep adding up the bids across all games in the same session, in memory.
-- Until there are at least 3 bluffs and 3 honest bids that have a pause, say "Not enough bids to compare your pauses. Play again." Never invent a pattern.
+- Until there are at least 3 bluffs and 3 honest bids that have a pause, say "Not enough bids to compare your pauses. Play again." Never invent a pattern. Still show the longest pause.
 - Say "That is only this session. It does not show when you are lying." Never write "detects lies" or "your tell".
 - The bot speaks a two-line version. The page shows the full version, with a button that copies it as text.
 

@@ -21,8 +21,8 @@ Each voice turn adds one line to `turns.jsonl`: what was heard, the bid understo
 pause, the waiting times in seconds, and any error. It has no audio and no card values.
 The silence wait and the total are estimates, because Sarvam reports the end of speech late.
 
-The screen shows only errors, what was heard, what the bot says, the last bid and your
-cards. LiveKit and Sarvam write everything else to `debug.log`, which starts empty in each
+The screen shows only errors, what was heard, what the bot says, the last bid, how many
+cards the bot has, and your cards. LiveKit and Sarvam write everything else to `debug.log`, which starts empty in each
 run. It has the words you said, so do not share it without a look.
 
 After each voice game, the bot says a short tell report and the screen shows the full one:

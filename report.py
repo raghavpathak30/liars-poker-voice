@@ -5,7 +5,7 @@ from statistics import median
 
 from rules import Bid, Card, describe
 
-MIN_BIDS = 3  # this many bluffs AND this many honest bids with a pause, before we show pauses
+MIN_BIDS = 3  # this many bluffs AND this many honest bids with a pause, before we compare pauses
 
 NOT_ENOUGH = "Not enough bids to compare your pauses. Play again."
 WARNING = "That is only this session. It does not show when you are lying."
@@ -31,7 +31,7 @@ class Report:
     honest_count: int  # honest bids that have a pause
     bluff_pause: float | None  # the median. None means there are not enough bids to compare
     honest_pause: float | None
-    longest: BidRecord | None  # the bid after the longest pause
+    longest: BidRecord | None  # the bid after the longest pause. None: no bid has a fair pause
 
 
 def named_card(card: Card, bid: Bid) -> bool:
@@ -58,11 +58,10 @@ def make_report(records: list[BidRecord]) -> Report:
 
     bluff_pauses = [record.pause for record in with_pause(bluffs)]
     honest_pauses = [record.pause for record in with_pause(honest)]
-    bluff_pause = honest_pause = longest = None
+    bluff_pause = honest_pause = None
     if len(bluff_pauses) >= MIN_BIDS and len(honest_pauses) >= MIN_BIDS:
         bluff_pause = median(bluff_pauses)
         honest_pause = median(honest_pauses)
-        longest = max(with_pause(records), key=lambda record: record.pause)
 
     return Report(
         bids=len(records),
@@ -72,7 +71,7 @@ def make_report(records: list[BidRecord]) -> Report:
         honest_count=len(honest_pauses),
         bluff_pause=bluff_pause,
         honest_pause=honest_pause,
-        longest=longest,
+        longest=max(with_pause(records), key=lambda record: record.pause, default=None),
     )
 
 
@@ -99,13 +98,14 @@ def full_report(report: Report) -> str:
     if report.bluff_pause is None:
         lines.append(NOT_ENOUGH)
     else:
-        bid = describe(report.longest.bid)
-        kind = "a bluff" if is_bluff(report.longest) else "honest"
         lines += [
             f"Middle pause before bluffs: {report.bluff_pause:.1f} seconds ({report.bluff_count} bids)",
             f"Middle pause before honest bids: {report.honest_pause:.1f} seconds"
             f" ({report.honest_count} bids)",
-            f"Longest pause: {report.longest.pause:.1f} seconds, then {bid} ({kind})",
         ]
+    if report.longest:
+        bid = describe(report.longest.bid)
+        kind = "a bluff" if is_bluff(report.longest) else "honest"
+        lines.append(f"Longest pause: {report.longest.pause:.1f} seconds, then {bid} ({kind})")
     lines.append(WARNING)
     return "\n".join(lines)

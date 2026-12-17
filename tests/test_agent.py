@@ -625,7 +625,7 @@ def test_clear_liar_is_played_without_the_model(liars_agent):
 def test_my_cards_are_said_without_the_model(liars_agent, words):
     assert hear(liars_agent, words) is False  # nothing goes to the model
     assert liars_agent.said == ["Your cards: king of spades, nine of hearts, four of diamonds."]
-    assert liars_agent.can_interrupt == [False]
+    assert liars_agent.can_interrupt == [False]  # or my cards could be cut off
     assert liars_agent.voice.game.bids == []
     assert liars_agent.heard == ""
     (line,) = logged(liars_agent)
@@ -657,6 +657,14 @@ def test_question_about_my_cards_drops_an_unfinished_bid(waiting):
 def test_other_words_about_my_cards_are_not_this_question(liars_agent, words):
     hear(liars_agent, words)
     assert not any(line.startswith("Your cards:") for line in liars_agent.said)
+
+
+def test_my_cards_at_the_start_of_a_round_cannot_be_cut_off(liars_agent, monkeypatch):
+    liars_agent.speak(liars_agent.voice.start_text())  # the first round
+    bot_will(monkeypatch, None, Bid("pair", 2))
+    hear(liars_agent, "pair of aces")  # the bot calls, and the same speech starts the next round
+    assert all("Your cards:" in line for line in liars_agent.said)
+    assert liars_agent.can_interrupt == [False, False]
 
 
 def test_other_lines_can_still_be_interrupted(liars_agent, monkeypatch):
@@ -1265,6 +1273,7 @@ def test_screen_has_only_the_last_turn_and_my_cards_at_the_bottom(liars_agent, m
         "Heard:      pair of queens",
         "Bot says:   You bid pair of queens. I bid pair of kings.",
         "Last bid:   pair of kings",
+        "Bot has:    3 cards",
         "Your cards: king of spades, nine of hearts, four of diamonds",
     ]
 

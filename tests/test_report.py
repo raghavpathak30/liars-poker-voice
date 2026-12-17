@@ -95,9 +95,19 @@ def test_too_few_bids_show_the_counts_but_no_pause(records):
     report = make_report(records)
     for text in (spoken_report(report), full_report(report)):
         assert NOT_ENOUGH in text
-        assert "pause before" not in text and "ongest pause" not in text and "seconds" not in text
+        assert "pause before" not in text and "middle pause was" not in text
     assert f"Bids: {len(records)}" in full_report(report)
     assert f"You bluffed {report.bluffs} times" in spoken_report(report)
+
+
+def test_longest_pause_is_shown_even_with_too_few_bids():
+    text = full_report(make_report([honest(1.0), bluff(4.2), opening(BLUFF, 60.0)]))
+    assert text.splitlines()[4:6] == [NOT_ENOUGH, "Longest pause: 4.2 seconds, then pair of sevens (a bluff)"]
+
+
+@pytest.mark.parametrize("records", [[], [bluff(None)], [opening(HONEST, 5.0)]])
+def test_no_longest_pause_without_a_fair_pause(records):
+    assert "Longest" not in full_report(make_report(records))
 
 
 # --- the two texts ---

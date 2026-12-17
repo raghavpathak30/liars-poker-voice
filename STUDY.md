@@ -121,8 +121,9 @@ and `turn_log.py` measures the pauses.
    a question first or started before the bot had finished. An opening bid is left
    out because I was also looking at new cards.
 4. Line 62: `if len(bluff_pauses) >= MIN_BIDS and len(honest_pauses) >= MIN_BIDS:`
-   With fewer than 3 of each, the pauses stay `None` and the report says "Not enough
-   bids". This is how the report never invents a pattern.
+   With fewer than 3 of each, the middle pauses stay `None` and the report says "Not
+   enough bids". This is how the report never invents a pattern. The longest pause is
+   still shown, because it does not compare anything.
 5. Line 63: `bluff_pause = median(bluff_pauses)`
    The median is the middle value. One very long pause, for example when someone
    answers the door, moves an average a lot but hardly moves the median.
