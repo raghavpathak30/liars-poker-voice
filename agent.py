@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 import wave
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from game import Game, RoundResult
 from play import show
 from report import BidRecord
 from rules import HANDS, SUITS, Bid, describe
+from turn_log import TurnLog
 
 MIN_DELAY = 0.2  # seconds to wait after Sarvam says "the player stopped"
 EXTRA_WAIT = 1.0  # more seconds to wait after "pair of..." or "ace high", because more may come
@@ -60,6 +62,7 @@ TTS_SETTINGS = {
     "min_buffer_size": 30,
 }
 AUDIO_FOLDER = Path(__file__).parent / "audio_cache"  # spoken lines are saved here and used again
+LOG_FILE = Path(__file__).parent / "turns.jsonl"  # one line per turn, with no card values
 
 # Stands for the player's cards. It is always a line of its own, and that line is never saved.
 MY_CARDS = "{my cards}"
@@ -296,6 +299,26 @@ def is_clear_liar(heard: str) -> bool:
     return said_one_of(CLEAR_LIAR, heard) and all(word in CLEAR_LIAR + small for word in words)
 
 
+def hide_cards(heard: str) -> str:
+    """Replace every rank and suit by "[card]", for the log. A clear bid is kept as it is.
+
+    The player may read out their cards, or the microphone may hear the bot say them.
+    """
+    hands, ranks, suits, all_known = parts_said(heard)
+    one_flush = hands in (["flush"], ["straight_flush"]) and not fits_two_bids(hands, ranks, suits)
+    if all_known and hands and (one_flush or not suits):
+        return heard
+    names = [name for table in (RANK_SAID, SUIT_SAID) for said in table.values() for name in said]
+    long_names = tuple(name for name in names if len(name) > 2)  # also finds "किंग्स"
+
+    def hide(match) -> str:
+        word = match[0].lower()
+        is_card = word.removesuffix("s") in names or word.startswith(long_names)
+        return "[card]" if is_card else match[0]
+
+    return re.sub(r"[^\s\-'’\".,;:!?।]+", hide, heard)
+
+
 def clean_tool_name(name: str) -> str:
     """The model sometimes sends "call_liar</arg_value>" when it means "call_liar"."""
     return name.split("<")[0].strip()
@@ -468,15 +491,27 @@ class VoiceGame:
 
 
 class LiarsPokerAgent(Agent):
-    def __init__(self, speaker: Speaker) -> None:
+    def __init__(self, speaker: Speaker, log: TurnLog) -> None:
         super().__init__(instructions=INSTRUCTIONS)
         self.speaker = speaker
+        self.log = log
+        self.understood: str | None = None  # the move that was read from the words, for the log
         self.voice = VoiceGame()
         self.heard = ""  # the player's words that are not answered yet
         self.waiting: asyncio.Task | None = None  # runs while an unfinished bid gets more time
 
     async def on_enter(self) -> None:
+        self.session.on("agent_state_changed", self.log.bot_state)
+        self.session.on("user_state_changed", self.log.player_state)
+        self.session.on("error", self.log_error)
+        self.session.on("close", lambda _: self.log.close())
         self.speak(self.voice.start_text())
+
+    def log_error(self, event) -> None:
+        """Only the kind of error, because the full text could hold anything."""
+        error = getattr(event.error, "error", event.error)
+        status = getattr(error, "status_code", "")
+        self.log.error(f"{type(event.source).__name__} {type(error).__name__} {status}".strip())
 
     def remember(self, words: str) -> None:
         """Join the words to an unfinished bid, unless the player starts a different move."""
@@ -488,8 +523,10 @@ class LiarsPokerAgent(Agent):
         """The player stopped talking. Only words that code cannot read go on to the model."""
         self.stop_waiting()  # the player went on
         self.remember(new_message.text_content or "")
+        self.understood = None
+        self.log.words(new_message.metrics.get("stopped_speaking_at", time.time()))
         if is_clear_liar(self.heard):
-            self.play(self.voice.human_calls_liar)
+            self.play(self.say_liar)
         elif is_only_x_high(self.heard):
             self.wait_then(self.play_heard_bid)
         elif parts_said(self.heard)[-1]:
@@ -503,7 +540,7 @@ class LiarsPokerAgent(Agent):
             self.waiting.cancel()
 
     def play_heard_bid(self) -> None:
-        self.play(lambda: self.voice.human_bid(read_words(self.heard)))
+        self.play(lambda: self.bid(read_words(self.heard)))
 
     def ask_later(self, question: str) -> None:
         self.wait_then(lambda: self.speak(question))
@@ -514,10 +551,12 @@ class LiarsPokerAgent(Agent):
 
     async def wait_for_quiet(self, action) -> None:
         """Act after one quiet second. If the player goes on, their next words cancel this."""
+        started = time.time()
         quiet = 0.0
         while quiet < EXTRA_WAIT:
             await asyncio.sleep(0.05)
             quiet = 0.0 if self.session.user_state == "speaking" else quiet + 0.05
+        self.log.waited(time.time() - started)
         action()
 
     async def llm_node(self, chat_ctx, tools, model_settings):
@@ -531,6 +570,7 @@ class LiarsPokerAgent(Agent):
         short_ctx.add_message(role="user", content=self.heard)
 
         called_a_tool = False
+        started = time.time()
         async for chunk in Agent.default.llm_node(self, short_ctx, tools, model_settings):
             if getattr(chunk, "delta", None):
                 chunk.delta.content = None
@@ -538,6 +578,7 @@ class LiarsPokerAgent(Agent):
                     call.name = clean_tool_name(call.name)
                     called_a_tool = True
             yield chunk
+        self.log.model(time.time() - started)
         if not called_a_tool:
             self.speak(self.voice.status())
             self.heard = ""
@@ -548,6 +589,7 @@ class LiarsPokerAgent(Agent):
         audio = self.speaker.frames(lines)  # the line with the player's cards is not saved
         text = " ".join(line for line, _ in lines)
         self.print_screen(text)
+        self.log.answered(hide_cards(self.heard), self.understood)
         self.session.say(text, audio=audio, add_to_chat_ctx=False)
 
     def print_screen(self, line: str) -> None:
@@ -594,7 +636,7 @@ class LiarsPokerAgent(Agent):
             suit: Only for flush and straight flush: spades, hearts, diamonds or clubs.
         """
         return self.play(
-            lambda: self.voice.human_bid(read_bid(hand, rank, second_rank, suit, self.heard))
+            lambda: self.bid(read_bid(hand, rank, second_rank, suit, self.heard))
         )
 
     @function_tool
@@ -605,21 +647,31 @@ class LiarsPokerAgent(Agent):
     @function_tool
     async def repeat_last_bid(self, ctx: RunContext):
         """The player asks what the last bid was."""
-        return self.play(self.voice.repeat_last_bid)
+        return self.play(self.say_last_bid)
 
     @function_tool
     async def new_game(self, ctx: RunContext):
         """The player asks to start a new game."""
         return self.play(self.start_new_game)
 
+    def bid(self, bid: Bid) -> str:
+        self.understood = describe(bid)
+        return self.voice.human_bid(bid)
+
+    def say_last_bid(self) -> str:
+        self.understood = "last bid"
+        return self.voice.repeat_last_bid()
+
     def say_liar(self) -> str:
         if not said_one_of(LIAR_SAID, self.heard):
             raise ValueError(self.voice.status())
+        self.understood = "liar"
         return self.voice.human_calls_liar()
 
     def start_new_game(self) -> str:
         if not said_one_of(NEW_GAME_SAID, self.heard):
             raise ValueError(self.voice.status())
+        self.understood = "new game"
         return self.voice.new_game()
 
 
@@ -656,7 +708,7 @@ async def entrypoint(ctx: JobContext) -> None:
     session = make_session()
     session.tts.prewarm()  # open the connection now, so the first line starts sooner
     speaker = Speaker(session.tts, AUDIO_FOLDER)
-    await session.start(agent=LiarsPokerAgent(speaker), room=ctx.room)
+    await session.start(agent=LiarsPokerAgent(speaker, TurnLog(LOG_FILE)), room=ctx.room)
     await speaker.prepare_common_lines()
 
 

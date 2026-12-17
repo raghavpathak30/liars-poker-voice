@@ -17,6 +17,10 @@ and `SARVAM_API_KEY`. Use headphones, so that the bot does not hear itself.
 Every spoken line is saved in `audio_cache/` and used again, except the line with your
 cards. `make_audio.py --make` makes all 388 bids the bot can say. It uses Sarvam credits.
 
+Each voice turn adds one line to `turns.jsonl`: what was heard, the bid understood, your
+pause, the waiting times in seconds, and any error. It has no audio and no card values.
+The silence wait and the total are estimates, because Sarvam reports the end of speech late.
+
 ## Credit
 
 Kushagra Garg made a website for this game: github.com/USI-27/Liars-Poker.

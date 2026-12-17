@@ -1,6 +1,7 @@
 """Tests for the parts of agent.py that need no microphone and no internet."""
 
 import asyncio
+import json
 import random
 import re
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from agent import (
     UnfinishedBid,
     VoiceGame,
     clean_tool_name,
+    hide_cards,
     is_clear_liar,
     read_bid,
     read_words,
@@ -25,6 +27,7 @@ from livekit.agents import APIError, StopResponse
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.rtc import AudioFrame
 from play import show
+from turn_log import TurnLog
 from rules import HANDS, SUITS, Bid, Card, describe, is_valid, make_deck
 
 J, Q, K, A = 11, 12, 13, 14
@@ -362,7 +365,7 @@ def test_records_are_kept_when_a_new_game_starts(monkeypatch):
 
 
 @pytest.fixture
-def liars_agent(monkeypatch):
+def liars_agent(monkeypatch, tmp_path):
     said = []
 
     def say(line, *, audio, add_to_chat_ctx):
@@ -370,7 +373,7 @@ def liars_agent(monkeypatch):
         said.append(line)
 
     monkeypatch.setattr(LiarsPokerAgent, "session", SimpleNamespace(say=say))
-    liar = LiarsPokerAgent(Speaker(tts=None, folder=None))
+    liar = LiarsPokerAgent(Speaker(tts=None, folder=None), TurnLog(tmp_path / "log" / "turns.jsonl"))
     liar.voice = voice_game()
     liar.said = said
     return liar
@@ -734,6 +737,90 @@ def test_two_tool_calls_for_one_unfinished_bid_ask_only_once(waiting):
 
     asyncio.run(talk())
     assert waiting.said == ["Which rank?"]
+
+
+# --- the log file ---
+
+
+def logged(liars_agent):
+    """Close the log, as at the end of a session, and read it."""
+    liars_agent.log.close()
+    path = liars_agent.log.path
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("words, understood", [
+    ("Pair of nines.", "pair of nines"),
+    ("liar", "liar"),
+    ("pair of kings and nines", None),
+])
+def test_log_has_the_words_and_the_bid(liars_agent, monkeypatch, words, understood):
+    bot_will(monkeypatch, Bid("pair", K))
+    liars_agent.voice.game.bids = [Bid("pair", 2)]
+    hear(liars_agent, words)
+    (line,) = logged(liars_agent)
+    assert (line["heard"], line["understood"]) == (words, understood)
+
+
+@pytest.mark.parametrize("tool, words, understood", [
+    ("make_bid", "मैं pair of kings बोलूंगा", "pair of kings"),
+    ("new_game", "new game", "new game"),
+    ("repeat_last_bid", "last bid क्या थी?", "last bid"),
+])
+def test_log_has_what_the_model_understood(liars_agent, monkeypatch, tool, words, understood):
+    bot_will(monkeypatch, *[Bid("pair", A)] * 2)
+    assert hear(liars_agent, words) is True
+    args = ("pair", "king") if tool == "make_bid" else ()
+    asyncio.run(getattr(liars_agent, tool)(None, *args))
+    assert [line["understood"] for line in logged(liars_agent)] == [understood]
+
+
+def test_log_has_words_that_are_not_a_move(liars_agent, monkeypatch):
+    hear(liars_agent, "Yes.")
+    run_llm_node(liars_agent, monkeypatch, model_chunk("ok"))
+    (line,) = logged(liars_agent)
+    assert (line["heard"], line["understood"]) == ("Yes.", None)
+    assert line["llm"] >= 0
+
+
+@pytest.mark.parametrize("words", [
+    "pair of kings", "Two pair, kings and...", "ace high, spades flush", "बादशाह का जोड़ा।",
+    "three of a kind, threes", "liar", "new game", "Yes.", "जूट",
+])
+def test_bids_and_other_words_are_logged_as_they_were_heard(words):
+    assert hide_cards(words) == words
+
+
+@pytest.mark.parametrize("words, hidden", [
+    ("my cards are king of hearts and 9 of clubs", "my cards are [card] of [card] and [card] of [card]"),
+    ("Your cards: ten of spades, four of hearts.", "Your cards: [card] of [card], [card] of [card]."),
+    ("pair, king of hearts and king of spades", "pair, [card] of [card] and [card] of [card]"),
+    ("pair, king of hearts", "pair, [card] of [card]"),
+    ("king, nine, four", "[card], [card], [card]"),  # not a bid, so maybe a hand
+    ("मेरे पास हुकुम का बादशाह है", "मेरे पास [card] का [card] है"),
+    ("किंग्स और हार्ट्स, देखो", "[card] और [card], देखो"),
+    ("I have a nine, so pair of kings", "I have a [card], so pair of [card]"),
+])
+def test_card_values_are_never_logged(words, hidden):
+    assert hide_cards(words) == hidden
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_log_never_has_my_cards_or_the_bots_cards(liars_agent, seed):
+    """Play a whole game, and read my cards out loud in every round."""
+    random.seed(seed)
+    voice = liars_agent.voice = VoiceGame()
+    liars_agent.speak(voice.start_text())
+    while voice.game.winner is None:
+        hear(liars_agent, f"wait, my cards are {show(voice.game.hands['human'])}")
+        liars_agent.speak(voice.status())
+        liars_agent.heard = ""
+        hear(liars_agent, "liar" if voice.game.bids else "four of a kind, aces")
+    lines = logged(liars_agent)
+    assert len(lines) >= 6
+    for line in lines:
+        assert cards_named_in(json.dumps(line, ensure_ascii=False)) == set()
+        assert set(line) == {"time", "heard", "understood", "pause", "silence_wait", "llm", "voice", "total", "error"}
 
 
 # --- the audio of a line ---
