@@ -85,7 +85,8 @@ SAY_AGAIN = "Please say the whole bid again."  # the words fit two different bid
 ASK_FIRST = ["four_of_a_kind", "straight_flush"]
 SAY_BID_AGAIN = "Please say your bid again."  # the player said no
 # Hindi words are also in Devanagari, because speech to text often writes them that way.
-YES_SAID = ["yes", "haan", "ha", "correct", "हाँ", "हां", "हा"]
+# Not "ha" or "हा": laughter is heard as "ha ha".
+YES_SAID = ["yes", "haan", "correct", "हाँ", "हां"]
 NO_SAID = ["no", "nahi", "galat", "नहीं", "नही", "गलत", "ग़लत"]
 
 # Short lines that are always the same. Their audio is made once, when the agent starts.

@@ -1972,7 +1972,7 @@ def test_a_clear_straight_flush_is_asked_about_without_the_model(liars_agent):
     assert liars_agent.voice.game.bids == []
 
 
-@pytest.mark.parametrize("words", ["yes", "Yes.", "haan", "Ha.", "correct", "हाँ", "हां।", "Yes, four of a kind."])
+@pytest.mark.parametrize("words", ["yes", "Yes.", "haan", "Haan.", "correct", "हाँ", "हां।", "Yes, four of a kind."])
 def test_yes_plays_the_bid(liars_agent, monkeypatch, words):
     bot_will(monkeypatch, Bid("straight_flush", 9, suit="hearts"))
     asked_right(liars_agent)
@@ -2034,3 +2034,11 @@ def test_a_bid_said_back_keeps_the_pause_before_the_first_try(table, monkeypatch
     asyncio.run(talk())
     assert table.voice.game.bids[1] == KINGS_FOUR  # bids[0] is the table's own
     assert pauses(table) == [3.0]
+
+
+@pytest.mark.parametrize("words", ["ha", "Ha ha.", "हा", "हा हा।"])
+def test_ha_is_not_a_yes(liars_agent, words):
+    asked_right(liars_agent)
+    assert hear(liars_agent, words) is False
+    assert liars_agent.said[1] == RIGHT_KINGS  # asked once more
+    assert liars_agent.voice.game.bids == []
