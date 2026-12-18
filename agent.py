@@ -80,6 +80,14 @@ MY_CARDS = "{my cards}"
 
 SAY_AGAIN = "Please say the whole bid again."  # the words fit two different bids
 
+# These bids are said back to the player first, and played only after a yes. On 18 December
+# 2026, "pair of kings" was heard as "Four of King." and played as four of a kind.
+ASK_FIRST = ["four_of_a_kind", "straight_flush"]
+SAY_BID_AGAIN = "Please say your bid again."  # the player said no
+# Hindi words are also in Devanagari, because speech to text often writes them that way.
+YES_SAID = ["yes", "haan", "ha", "correct", "हाँ", "हां", "हा"]
+NO_SAID = ["no", "nahi", "galat", "नहीं", "नही", "गलत", "ग़लत"]
+
 # Short lines that are always the same. Their audio is made once, when the agent starts.
 COMMON_LINES = [
     "Your turn.",
@@ -100,6 +108,7 @@ COMMON_LINES = [
     "Which two ranks?",
     "And the second rank?",
     SAY_AGAIN,
+    SAY_BID_AGAIN,
     "That bid is not higher than the last one.",
     "There is no bid to call yet.",
     "The game is over.",
@@ -375,6 +384,16 @@ def hide_cards(heard: str, read_as: str = "") -> str:
     return re.sub(r"[^\s\-'’\".,;:!?।]+", hide, heard)
 
 
+def yes_or_no(heard: str) -> str | None:
+    """"yes" or "no" for the answer to "Right?". None if it is neither, or both."""
+    words = re.split(r"[\s\-'’\".,;:!?।]+", heard.lower())  # not words_in: "yes" stays "yes"
+    yes = any(word in YES_SAID for word in words)
+    no = any(word in NO_SAID for word in words)
+    if yes == no:
+        return None
+    return "yes" if yes else "no"
+
+
 def clean_tool_name(name: str) -> str:
     """The model sometimes sends "call_liar</arg_value>" when it means "call_liar"."""
     return name.split("<")[0].strip()
@@ -421,6 +440,11 @@ def make_tts() -> sarvam.TTS:
 
 def bot_bid_line(bid: Bid) -> str:
     return f"I bid {describe(bid)}."
+
+
+def right_line(bid: Bid) -> str:
+    """The bot says back a bid from ASK_FIRST before it plays it."""
+    return f"I heard {describe(bid)}. Right?"
 
 
 class Speaker:
@@ -606,6 +630,8 @@ class LiarsPokerAgent(Agent):
         self.pause: float | None = None  # before the first try. None: do not use it in the report
         self.stopping = False  # True after error 402
         self.waiting: asyncio.Task | None = None  # runs while an unfinished bid gets more time
+        self.unconfirmed: Bid | None = None  # a bid from ASK_FIRST that waits for "Right?"
+        self.asked_right_twice = False  # True after "Right?" was asked a second time
 
     async def on_enter(self) -> None:
         self.session.on("agent_state_changed", self.log.bot_state)
@@ -660,7 +686,9 @@ class LiarsPokerAgent(Agent):
         if self.first_try:  # if the bid was misheard, its next tries keep this pause
             self.pause = self.log.turn["pause"]
             self.first_try = False
-        if is_clear_liar(self.heard):
+        if self.unconfirmed:
+            self.play(self.answer_right)  # the answer to "Right?" never goes to the model
+        elif is_clear_liar(self.heard):
             self.play(self.say_liar)
         elif asks_for_my_cards(self.heard):
             self.play(self.say_my_cards)
@@ -817,11 +845,32 @@ class LiarsPokerAgent(Agent):
         """The player asks to start a new game."""
         return self.play(self.start_new_game)
 
-    def bid(self, bid: Bid) -> str:
+    def bid(self, bid: Bid, confirmed: bool = False) -> str:
+        """Play the player's bid. A bid from ASK_FIRST is first said back, if the game allows it."""
+        if bid.hand in ASK_FIRST and not confirmed:
+            self.voice.game.check_bid("human", bid)  # a refused bid is refused now, not after "yes"
+            self.unconfirmed, self.asked_right_twice = bid, False
+            self.understood = f"{describe(bid)}?"
+            return right_line(bid)
         self.understood = describe(bid)
         text = self.voice.human_bid(bid, self.pause)
         self.first_try = True
         return text
+
+    def answer_right(self) -> str:
+        """The player answers "Right?". Other words get the question once more.
+
+        The pause stays the one before the first try, as for any bid that was misheard.
+        """
+        bid, answer = self.unconfirmed, yes_or_no(self.heard)
+        if answer is None and not self.asked_right_twice:
+            self.asked_right_twice = True
+            return right_line(bid)
+        self.unconfirmed = None
+        if answer == "yes":
+            return self.bid(bid, confirmed=True)
+        self.understood = "no"
+        return SAY_BID_AGAIN
 
     def say_last_bid(self) -> str:
         self.understood = "last bid"

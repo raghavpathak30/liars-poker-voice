@@ -52,13 +52,17 @@ class Game:
 
     def make_bid(self, player: str, bid: Bid) -> None:
         """Make a bid. A bid that is not allowed raises ValueError and changes nothing."""
+        self.check_bid(player, bid)
+        self.bids.append(bid)
+        self.turn = other(player)
+
+    def check_bid(self, player: str, bid: Bid) -> None:
+        """Raise ValueError if this bid is not allowed now. Changes nothing."""
         self.check_turn(player)
         if not is_valid(bid):
             raise ValueError("Something is missing or wrong in that bid.")
         if self.bids and not is_higher(bid, self.bids[-1]):
             raise ValueError("That bid is not higher than the last one.")
-        self.bids.append(bid)
-        self.turn = other(player)
 
     def call_liar(self, player: str) -> RoundResult:
         """Show all the cards, decide who lost, and deal the next round."""

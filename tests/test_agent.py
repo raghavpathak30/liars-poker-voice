@@ -517,6 +517,9 @@ def test_my_cards_never_reach_the_model_or_the_bot(liars_agent, monkeypatch, see
         else:
             liars_agent.heard = "four aces"
             result = asyncio.run(liars_agent.make_bid(None, "four_of_a_kind", "ace"))
+            if liars_agent.unconfirmed:  # the bot asked "Right?"
+                liars_agent.heard = "yes"
+                result = liars_agent.play(liars_agent.answer_right)
         # The model may be told only the bot's old cards, and only after a reveal.
         told = {f"{rank} of {suit}" for rank, suit in cards_named_in(result.output)}
         revealed = card_names(voice.last_result.hands["bot"]) if voice.last_result else set()
@@ -811,9 +814,11 @@ def test_x_high_waits_because_flush_may_still_come(waiting, monkeypatch):
         await asyncio.sleep(0.05)
         assert waiting.voice.game.bids == []  # not played yet
         await waiting.turn("Clubs straight flush.")
+        await waiting.turn("haan")  # the answer to "Right?"
 
     asyncio.run(talk())
-    assert waiting.said[0].startswith("You bid nine high, clubs straight flush.")
+    assert waiting.said[0] == "I heard nine high, clubs straight flush. Right?"
+    assert waiting.said[1].startswith("You bid nine high, clubs straight flush.")
 
 
 def test_x_high_is_played_once_after_the_wait(waiting, monkeypatch):
@@ -1102,6 +1107,8 @@ def test_log_never_has_my_cards_or_the_bots_cards(liars_agent, seed):
         liars_agent.speak(voice.status())
         liars_agent.heard = ""
         hear(liars_agent, "liar" if voice.game.bids else "four of a kind, aces")
+        if liars_agent.unconfirmed:  # the bot asked "Right?"
+            hear(liars_agent, "yes")
     lines = logged(liars_agent)
     assert len(lines) >= 6
     for line in lines:
@@ -1244,6 +1251,7 @@ def finish_game(liars_agent, monkeypatch):
     liars_agent.voice.game.bids = [Bid("pair", 9)]
     bot_will(monkeypatch, None)
     hear(liars_agent, "four of a kind, aces")
+    hear(liars_agent, "yes")  # the answer to "Right?"
 
 
 def test_bot_says_the_report_after_the_last_round_only(liars_agent, monkeypatch):
@@ -1253,7 +1261,7 @@ def test_bot_says_the_report_after_the_last_round_only(liars_agent, monkeypatch)
     liars_agent.voice.game.hands = {"human": HUMAN_CARDS, "bot": BOT_CARDS}
     liars_agent.voice.game.turn = "human"
     finish_game(liars_agent, monkeypatch)
-    assert liars_agent.said[1].endswith(
+    assert liars_agent.said[-1].endswith(
         "I win the game. Say new game. You bluffed 2 times and I caught 2. "
         "Not enough bids to compare your pauses. Play again. "
         "That is only this session. It does not show when you are lying."
@@ -1626,7 +1634,9 @@ def test_state_never_has_the_bots_cards_before_they_are_shown(liars_agent, monke
         last = voice.game.bids[-1] if voice.game.bids else None
         higher = [bid for bid in all_bids() if last is None or is_higher(bid, last)]
         move = describe(random.choice(higher[:15])) if higher and random.random() < 0.7 else "liar"
-        for words in (random.choice(["Ever.", "What are my cards?", "high card two"]), move):
+        for words in (random.choice(["Ever.", "What are my cards?", "high card two"]), move, "yes"):
+            if words == "yes" and not liars_agent.unconfirmed:
+                continue  # "yes" only answers the bot's "Right?"
             said.append(words)
             if hear(liars_agent, words):
                 liars_agent.say_status()  # what happens when the model calls no tool
@@ -1927,3 +1937,100 @@ def test_bid_result_and_new_round_are_separate_lines(monkeypatch):
         "{my cards}",
         "I bid pair of jacks.",
     ]
+
+
+# --- four of a kind and straight flush are checked with the player first ---
+
+KINGS_FOUR = Bid("four_of_a_kind", K)
+RIGHT_KINGS = "I heard four of a kind, kings. Right?"
+
+
+def asked_right(liars_agent):
+    """Today's game (18 December 2026): "pair of kings" was heard as "Four of King."."""
+    assert hear(liars_agent, "Four of King.") is True  # code leaves it to the model
+    asyncio.run(liars_agent.make_bid(None, "four_of_a_kind", "king", "null", "null"))
+    assert liars_agent.said == [RIGHT_KINGS]
+
+
+def test_four_of_king_is_asked_about_and_not_played(liars_agent):
+    asked_right(liars_agent)
+    assert liars_agent.voice.game.bids == []
+    assert liars_agent.heard == ""
+
+
+def test_the_line_is_made_from_a_template():
+    assert agent.right_line(KINGS_FOUR) == RIGHT_KINGS
+    spades = Bid("straight_flush", 9, suit="spades")
+    assert agent.right_line(spades) == f"I heard {describe(spades)}. Right?"
+    assert agent.SAY_BID_AGAIN in agent.COMMON_LINES
+
+
+def test_a_clear_straight_flush_is_asked_about_without_the_model(liars_agent):
+    bid = Bid("straight_flush", 9, suit="spades")
+    assert hear(liars_agent, describe(bid)) is False
+    assert liars_agent.said == [agent.right_line(bid)]
+    assert liars_agent.voice.game.bids == []
+
+
+@pytest.mark.parametrize("words", ["yes", "Yes.", "haan", "Ha.", "correct", "हाँ", "हां।", "Yes, four of a kind."])
+def test_yes_plays_the_bid(liars_agent, monkeypatch, words):
+    bot_will(monkeypatch, Bid("straight_flush", 9, suit="hearts"))
+    asked_right(liars_agent)
+    assert hear(liars_agent, words) is False  # the answer never goes to the model
+    assert liars_agent.voice.game.bids[0] == KINGS_FOUR
+    assert liars_agent.said[1] == "You bid four of a kind, kings. I bid " + describe(Bid("straight_flush", 9, suit="hearts")) + "."
+
+
+@pytest.mark.parametrize("words", ["no", "No.", "nahi", "galat", "नहीं।", "गलत", "No, pair of kings."])
+def test_no_asks_for_the_bid_again(liars_agent, monkeypatch, words):
+    asked_right(liars_agent)
+    assert hear(liars_agent, words) is False
+    assert liars_agent.said[1] == agent.SAY_BID_AGAIN == "Please say your bid again."
+    assert liars_agent.voice.game.bids == []
+    bot_will(monkeypatch, Bid("pair", A))
+    hear(liars_agent, "Pair of kings.")  # the next words are a new bid
+    assert liars_agent.voice.game.bids == [Bid("pair", K), Bid("pair", A)]
+
+
+def test_other_words_ask_once_more_and_then_the_bid_is_said_again(liars_agent):
+    asked_right(liars_agent)
+    assert hear(liars_agent, "clubs.") is False
+    assert liars_agent.said[1] == RIGHT_KINGS
+    assert hear(liars_agent, "तो वो") is False
+    assert liars_agent.said[2] == agent.SAY_BID_AGAIN
+    assert liars_agent.voice.game.bids == []
+
+
+def test_yes_after_asking_once_more_plays_the_bid(liars_agent, monkeypatch):
+    bot_will(monkeypatch, Bid("straight_flush", 9, suit="hearts"))
+    asked_right(liars_agent)
+    hear(liars_agent, "hmm")
+    hear(liars_agent, "haan")
+    assert liars_agent.voice.game.bids[0] == KINGS_FOUR
+
+
+def test_a_four_of_a_kind_the_game_refuses_is_refused_at_once(liars_agent):
+    liars_agent.voice.game.bids = [Bid("four_of_a_kind", A)]
+    hear(liars_agent, "four of a kind, kings")
+    assert "not higher" in liars_agent.said[0]
+    assert hear(liars_agent, "yes") is True  # nothing waits for an answer: it goes to the model
+
+
+def test_lower_hands_are_not_asked_about(liars_agent, monkeypatch):
+    bot_will(monkeypatch, Bid("four_of_a_kind", A))
+    hear(liars_agent, "three of a kind, kings")
+    assert liars_agent.said == ["You bid three of a kind, kings. I bid four of a kind, aces."]
+
+
+@pytest.mark.parametrize("answers", [["yes"], ["hmm", "haan"], ["no", "four of a kind, kings", "yes"]])
+def test_a_bid_said_back_keeps_the_pause_before_the_first_try(table, monkeypatch, answers):
+    bot_will(monkeypatch, Bid("straight_flush", 9, suit="hearts"))
+
+    async def talk():
+        await table.says("four of a kind, kings", 3.0)
+        for answer in answers:
+            await table.says(answer, 0.4)
+
+    asyncio.run(talk())
+    assert table.voice.game.bids[1] == KINGS_FOUR  # bids[0] is the table's own
+    assert pauses(table) == [3.0]

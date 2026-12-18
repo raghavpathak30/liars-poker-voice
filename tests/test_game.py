@@ -134,3 +134,14 @@ def test_nobody_can_play_after_the_game_is_over():
     assert game.winner == "human"
     with pytest.raises(ValueError, match="over"):
         game.make_bid(game.turn, Bid("pair", 9))
+
+
+def test_check_bid_refuses_like_make_bid_and_changes_nothing():
+    game = game_with(KING_AND_LOW, ANOTHER_KING)
+    game.check_bid("human", Bid("pair", K))
+    assert game.bids == [] and game.turn == "human"
+    game.make_bid("human", Bid("pair", K))
+    with pytest.raises(ValueError, match="not higher"):
+        game.check_bid("bot", Bid("pair", 9))
+    with pytest.raises(ValueError, match="not your turn"):
+        game.check_bid("human", Bid("pair", A))
