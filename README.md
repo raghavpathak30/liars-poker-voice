@@ -6,9 +6,9 @@ terminal by typing, but without the page and the tell report.
 
 ## Set up and play
 
-You need a microphone, headphones, and the file `audio_cache.tar.gz`, which Raghav sends
-you. On Windows, go to the "Windows" part below. These steps are for Linux and macOS. They
-were tested only on Linux. You also need git.
+You need headphones with a microphone, and the file `audio_cache.tar.gz`, which Raghav
+sends you. On Windows, go to the "Windows" part below. These steps are for Linux and
+macOS. They were tested only on Linux. You also need git.
 
 1. Install uv. It also installs the right Python for you.
 
@@ -43,8 +43,8 @@ were tested only on Linux. You also need git.
 
    It must say `To make: 0 lines`.
 
-6. Put on headphones, so that the bot does not hear itself. Start the game, and allow the
-   microphone if the computer asks:
+6. Put on headphones with a microphone. The computer's own microphone mishears many words
+   (see "What still breaks"). Start the game, and allow the microphone if the computer asks:
 
        uv run --env-file .env python agent.py console
 
@@ -101,7 +101,8 @@ Type the commands in PowerShell: open the Start menu, type `PowerShell` and pres
 
 6. Allow the microphone. Open Settings, "Privacy & security", "Microphone". Turn on
    "Microphone access" and "Let desktop apps access your microphone". Then put on
-   headphones, so that the bot does not hear itself.
+   headphones with a microphone. The computer's own microphone mishears many words (see
+   "What still breaks").
 
 7. Start the game:
 
@@ -214,7 +215,12 @@ because the bot made no sound before I spoke again. It is not in the times.
 
 - "Ace" and "jack" are often misheard.
 - The bot usually asks again, but it can still read a bid wrong.
-- It needs headphones. Without them, the bot can hear itself.
+- It needs headphones with a microphone. On 18 December 2026, a game with the computer's own
+  microphone and speakers went wrong. Speech to text wrote "clubs" or "spades" for four short
+  sounds, so the bot kept asking "Which hand?". It heard "pair of kings" as "Four of King.",
+  and that was played as four of a kind. The bot did not hear itself: none of these words came
+  while it was talking. Now the bot says back four of a kind and straight flush, and plays them
+  only after a yes.
 - If people talk near you, your turn stays open and the bot waits.
 - If the internet drops, the game ends. The window stays open, so press Ctrl+C and start again.
 
